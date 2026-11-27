@@ -104,9 +104,11 @@ impl Pending {
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed on
-/// (`warm-bad.txt` beside the pipeline library, one key to a line, then
-/// anything; `#` begins a comment), loaded on first use. `VICTORY_WARM_BAD=0`
-/// leaves the file unread.
+/// (`warm-bad.txt` beside the pipeline library, a line each:
+/// [`super::known::bad_line`]; `#` begins a comment) that this translator
+/// and driver have not made since ([`super::known::run_bad_keys`]), loaded
+/// on first use.
+/// `VICTORY_WARM_BAD=0` leaves the file unread.
 static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 
 fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
@@ -115,15 +117,12 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
         if std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0") {
             return Default::default();
         }
-        let listed = super::library::folder()
-            .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
-            .unwrap_or_default();
-        listed
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .filter_map(|l| l.split_whitespace().next())
-            .map(str::to_owned)
-            .collect()
+        let read = |name: &str| {
+            super::library::folder()
+                .and_then(|d| std::fs::read_to_string(d.join(name)).ok())
+                .unwrap_or_default()
+        };
+        super::known::run_bad_keys(&read("warm-bad.txt"), &read("warm-done.txt"), &super::known::fingerprint())
     });
     f(keys)
 }
@@ -151,6 +150,17 @@ static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 /// Per worker slot: its compile ended in the C runtime's `abort()`
 /// ([`compiler_aborted`]), not in an access violation.
 static ABORTED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+/// Per worker slot: its compile ran out of stack ([`compiler_crashed`]).
+static OVERFLOWED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+
+/// The stack of a thread that makes host pipelines: the workers, and a
+/// `victory warm` process's. vkd3d-proton's dxil-spirv (3.1) walks a
+/// shader's control flow recursively; on an Intel UHD under Wine some
+/// translated compute shaders took it down without end (8,000 levels in the
+/// 1 MiB of a process's first thread, and 256 MiB did not do), and a worker
+/// went with each. The guard takes those; this much stack is for walks that
+/// are only deep.
+pub(crate) const COMPILE_STACK: usize = 8 << 20;
 /// Workers the guard took out of a crashed or aborted compile, over the run.
 static CAUGHT: AtomicU64 = AtomicU64::new(0);
 /// What each slot's worker is making, and whether it takes passes over the
@@ -233,16 +243,21 @@ fn guard_start() {
 }
 
 /// The handler: a worker inside a compile read or wrote one of the first
-/// pages. See [`guard_start`].
+/// pages, or ran out of stack (see [`COMPILE_STACK`]; without this the
+/// worker ended and its pipeline stayed waiting). See [`guard_start`].
+/// Little stack is left after an overflow: this needs little.
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
     const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
+    const STACK_OVERFLOW: i32 = 0xc000_00fd_u32 as i32;
     const CONTINUE_SEARCH: i32 = 0;
     // SAFETY: the system passes a live record.
     let record = unsafe { &*(*info).ExceptionRecord };
-    if record.ExceptionCode != ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[1] >= 0x10000 {
+    let overflow = record.ExceptionCode == STACK_OVERFLOW;
+    let low = record.ExceptionCode == ACCESS_VIOLATION && record.NumberParameters >= 2 && record.ExceptionInformation[1] < 0x10000;
+    if !(overflow || low) {
         return CONTINUE_SEARCH;
     }
     if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
@@ -253,7 +268,9 @@ unsafe extern "system" fn compiler_crashed(
         return CONTINUE_SEARCH;
     }
     let _ = COMPILING.try_with(|c| c.set(false));
-    FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+    let address = if record.NumberParameters >= 2 { record.ExceptionInformation[1] } else { 0 };
+    FAULT_ADDR[slot].store(address as u64, Ordering::Relaxed);
+    OVERFLOWED[slot].store(overflow, Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the system passes a live context.
     FAULT_RIP[slot].store(unsafe { (*(*info).ContextRecord).Rip }, Ordering::Relaxed);
@@ -517,6 +534,14 @@ fn lost(slot: usize) {
             shaders = ?p.shaders,
             "the compiler called abort() making a pipeline (an assertion or an unhandled exception: vkd3d-proton's dxil-spirv, or no memory): it is left out, the worker is replaced"
         );
+    } else if OVERFLOWED[slot].swap(false, Ordering::Relaxed) {
+        tracing::error!(
+            key = p.key,
+            shaders = ?p.shaders,
+            rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+            "the compiler ran out of stack making a pipeline (vkd3d-proton's dxil-spirv walking the shader's control flow without end): it is left out, \
+             the worker is replaced, and the next run does not make it"
+        );
     } else {
         tracing::error!(
             key = p.key,
@@ -531,7 +556,8 @@ fn lost(slot: usize) {
         use std::io::Write;
         let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
         if let Ok(mut f) = file {
-            let _ = writeln!(f, "{} ended the compiler in a run: {:?}", p.key, p.shaders);
+            let why = format!("ended the compiler in a run: {:?}", p.shaders);
+            let _ = writeln!(f, "{}", super::known::bad_line(&p.key, &super::known::fingerprint(), &why));
         }
     }
     let _ = p.made.set(None);
@@ -902,6 +928,7 @@ fn spawn_worker(screens_only: bool) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{slot}"))
+        .stack_size(COMPILE_STACK)
         .spawn(move || {
             WORKER_SLOT.set(slot);
             // Below the title's own threads (loading, recording),
@@ -987,6 +1014,41 @@ mod tests {
             }
             assert!(CAUGHT.load(Ordering::Acquire) > before, "the abort was taken");
         }
+    }
+
+    /// A compile that runs out of stack is taken by the guard, as dxil-spirv
+    /// walking a shader's control flow without end was: the process goes on,
+    /// and the worker it took is told apart (it is replaced elsewhere).
+    #[test]
+    fn a_stack_overflow_in_a_compile_leaves_the_worker_out() {
+        /// As deep as the stack goes: each level keeps 512 bytes.
+        fn deeper(n: u64) -> u64 {
+            let here = std::hint::black_box([n; 64]);
+            if std::hint::black_box(n) == u64::MAX {
+                return here[0];
+            }
+            deeper(n + 1).wrapping_add(here[7])
+        }
+        if !guard_on() {
+            return;
+        }
+        guard_start();
+        let before = CAUGHT.load(Ordering::Acquire);
+        let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+        let worker = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                WORKER_SLOT.set(slot);
+                COMPILING.set(true);
+                std::hint::black_box(deeper(0))
+            })
+            .unwrap();
+        let started = Instant::now();
+        while CAUGHT.load(Ordering::Acquire) == before && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(CAUGHT.load(Ordering::Acquire) > before, "the overflow was taken");
+        assert!(!worker.is_finished(), "the worker stays asleep");
     }
 
     /// winevulkan ending the process inside a worker's compile is taken by

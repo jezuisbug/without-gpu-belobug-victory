@@ -342,9 +342,92 @@ on a small iGPU gets more time with, until the next boot:
 echo 30000 | sudo tee /sys/class/drm/card*/engine/rcs0/preempt_timeout_ms
 ```
 
+Runs on 2026-11-27 lost the card the same way with 30 s. Each time it
+was in a small compute dispatch entering the world: 2 groups of 256
+threads, and before that 27 of 512. The kernel's record
+(`sudo cat /sys/class/drm/card1/error`) showed the command streamer
+waiting for that dispatch to end. Work that never ends, in a group that
+small, is most likely a group barrier some thread never reaches. On the
+console, a wave that ended is not waited for; on Intel, as on NVIDIA, the
+group waits for ever. So on any host that is not AMD RDNA hardware, the
+title's barriers now wait only where every thread is sure to reach them
+(`VICTORY_GROUP_SYNC=1`). `--set VICTORY_GROUP_SYNC=2` brings back every
+wait. `=0` drops every wait for one run, which tells whether a barrier is
+what stops the card. Any of these makes the shaders translate anew.
+Reading the record clears it (`echo 1 | sudo tee .../error`): the kernel
+keeps only the first.
+
 The iGPU also draws the desktop: while one piece of work runs that long,
 the whole screen stands still. A shader that never ends still loses the
 card, only later.
+
+A run on 2026-11-27 drew nothing at all, and the GPU stayed idle: five
+of the eight pipeline workers ended in the first seconds with "thread
+'victory-pipelines-N' has overflowed its stack". The pipelines they were
+making stayed waiting, no worker took their place, and after a while no
+pipeline was finished at all. The overflow is in vkd3d-proton 3.1's
+dxil-spirv (`d3d12core.dll`). Its routine that looks for a common
+dominator calls itself again for ever on some of our compute shaders.
+The same address was 8,000 levels deep in a stack of 1 MiB, and a stack
+of 256 MiB overflowed too. Upstream dxil-spirv rewrote these recursive
+walks in November 2026, after 3.1. Now:
+- The guard takes a stack overflow on a worker as it takes a crash. The
+  pipeline is left out and named in `warm-bad.txt`, another worker takes
+  the place, and the run goes on.
+- Workers have stacks of 8 MiB, for walks that are deep but end.
+- `victory warm` makes pipelines on a stack of the same size. An
+  overflow ends that process at once with 0xC00000FD (status 253; "the
+  compiler ran out of stack"). Under Wine the process used to stay alive
+  with that thread gone, and warm called it "hung for 180 s".
+- Mesa's compiler can also take memory without end on a pipeline. One
+  went past 23 GB in 50 s, all inside `libvulkan_intel.so` under
+  `vkCreateComputePipelines`, and the system stopped warm. Each warm
+  process may now hold a sixth of the RAM (2 to 8 GiB; `VICTORY_WARM_MB`
+  sets it). Above that the process is ended and its pipeline named in
+  `warm-bad.txt`. The number of processes at once also follows the free
+  memory.
+
+A run skips the pipelines in `warm-bad.txt`, so running `--warm` before
+the title keeps such pipelines out of the title's process too. Each line
+names the translator and driver it failed under (`victory warm`'s
+fingerprint; lines written before translator version 3 name none). After
+a change of either, warm tries the pipeline again in a process of its own
+and writes down what came of it. A run keeps leaving it out until warm
+has made it under the new fingerprint.
+
+What dxil-spirv recursed on was ours (found 2026-11-27, fixed in
+translator version 3). Every translated loop counts its iterations
+(`LOOP_LIMIT`). A loop the console closes with a plain jump back
+(`while (true) { ...; if (x) break; }`) tested the count on that jump and
+sent lanes past the limit to the program's end. That was a branch out of
+the loop and out of every loop around it, into one block that all such
+loops shared (18 loops in a compute shader of 122 blocks). Now the loop's
+own way out, where one ends every iteration, also takes lanes past the
+limit, as a loop closed by a conditional branch already did; they go on
+after the loop instead of ending (`limit_exits` in `lower.rs`). A loop
+without such a way out keeps the old test. Measured on this Intel UHD
+under Wine, compiling the compute pipelines of `warm-bad.txt` one at a
+time with `victory translate --pipelines` (45 s each at most):
+
+| 113 compute pipelines of `warm-bad.txt` | version 2 | version 3 |
+|---|---|---|
+| dxil-spirv out of stack | 74 | 1 |
+| the compile crashed the process (3: Mesa, via winevulkan; 5: an access violation) | 29 | 0 |
+| made | 0 | 31 |
+| still compiling in Mesa after 45 s | 10 | 81 |
+
+Of 185 compute pipelines warm had made, 181 are made now (179 before,
+with 3 the driver used to refuse now among them); 2 took more than 45 s
+(one took 43 s before). The one overflow left is the title's
+own: an inner loop whose way out leaves the outer loop too.
+
+Most of what is left is Mesa's Intel compiler, not dxil-spirv: it
+finishes its NIR passes, then works on the SIMD32 code without end (three
+of them ran 7 minutes). These programs need waves of 32 (they read the
+console's lane masks as data), and a SIMD32 program has half the
+registers a lane. One that did finish, in 53 s, had 157,383 instructions
+with 5,924 spills and 11,312 fills (`INTEL_DEBUG=cs`). `victory warm`
+stops each after 180 s and writes it down; a run then leaves it out.
 
 ### Sound that breaks while loading
 
@@ -428,10 +511,23 @@ Measured and left as they are:
 - Command lists: 600 host lists take 40 MB. Recording and running 64 lists
   of 50,000 copies each grew the working set by 12 MB (private memory by
   1 MB), which stayed the same after their reset and after they were gone.
-- In place (`VICTORY_INPLACE=1`): the card reads the title's own memory
-  where the copies are now. A probe on this GPU, without the title, found
-  that it works for private memory and not for shared sections. It stays
-  off by default and can be tried with `--set VICTORY_INPLACE=1`.
+- In place (`VICTORY_INPLACE`): the card reads the title's own memory
+  instead of a copy. A probe on this GPU, without the title, found that
+  this works for private memory. It does not work for views of the page
+  pool's sections, opened by their handle or by their address: the heap
+  opens, but the GPU does not see the view's bytes. Where the card's
+  memory is the PC's, stage 1 (windows in private memory) is now on by
+  default; `--set VICTORY_INPLACE=0` turns it off. In the run of
+  2026-11-27, 312 of the 343 copied regions were page-pool views, so most
+  windows stay copies. The probe runs again with
+  `VICTORY_TEST_CARD_PROBE=1 scripts/linux/test-wine.sh victory-gpu the_card_s_driver --nocapture`.
+- `scripts/play.sh --low-ram` caps streamed textures at 512
+  (`VICTORY_TEXTURE_MAX=512`). It also cuts the windows of title memory on
+  a 1 MiB grid, from the asked address on (`VICTORY_WINDOW_KB=1024`,
+  `VICTORY_WINDOW_TAILS=1`). In that run the 3,072 MB of windows lay over
+  2,248 MB of title memory, and 1,208 MB of them were ever copied. A finer
+  grid holds less, but copies more each frame. The memory line every five
+  seconds shows what it gives.
 
 On a card of its own under Wine, what is in use may read 0 MB the same way.
 That was not measured here. If it does, nothing lets go of the card's

@@ -257,6 +257,53 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// The line `warm-bad.txt` keeps for a pipeline left out: its key, the
+/// [`fingerprint`] it failed under, and why.
+pub fn bad_line(key: &str, fingerprint: &str, why: &str) -> String {
+    format!("{key} {fingerprint} {why}")
+}
+
+/// The keys `victory warm` leaves out: those `warm-bad.txt` (its `text`)
+/// names under `fingerprint`. A line of another translator or driver, or of
+/// none (lines had none before translator version 3), names a pipeline warm
+/// tries again: what made the compiler fail may be gone (translator version
+/// 3 removed the branch out of nested loops that dxil-spirv recursed on
+/// without end). A run is more careful: [`run_bad_keys`].
+pub fn bad_keys<'a>(text: &'a str, fingerprint: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(move |l| {
+            let mut words = l.split_whitespace();
+            let key = words.next()?;
+            (words.next() == Some(fingerprint)).then_some(key)
+        })
+}
+
+/// The keys a run leaves out: those `warm-bad.txt` (`bad`) names under
+/// `fingerprint`, and those it names otherwise (another translator or
+/// driver, or no fingerprint) that `victory warm` has not made since under
+/// this one (`done`, `warm-done.txt`: fingerprint, key). Warm tries the
+/// latter again in a process of its own; until it has, a run keeps them out
+/// as before (after translator version 3 about 80 of a run's first compute
+/// pipelines went from overflowing dxil-spirv's stack, which the guard
+/// takes, to compiles Mesa did not end in 7 minutes, which hold a worker).
+pub fn run_bad_keys(bad: &str, done: &str, fingerprint: &str) -> HashSet<String> {
+    let made: HashSet<&str> = done
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|&(of, _)| of == fingerprint)
+        .map(|(_, key)| key.trim())
+        .collect();
+    bad.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let key = words.next()?;
+            (words.next() == Some(fingerprint) || !made.contains(key)).then(|| key.to_owned())
+        })
+        .collect()
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
@@ -294,6 +341,55 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+}
+
+/// The stack [`make`] wants to run on: a run's pipeline workers have this
+/// much (a process's first thread has 1 MiB).
+pub const COMPILE_STACK: usize = super::make::COMPILE_STACK;
+
+/// The code a process ends with after [`end_on_stack_overflow`].
+pub const STACK_OVERFLOW: u32 = 0xc000_00fd;
+
+/// From here on, running out of stack anywhere in this process ends it at
+/// once with [`STACK_OVERFLOW`], for whoever started it to read. Under Wine
+/// an overflow in the host compiler (dxil-spirv walking a shader's control
+/// flow without end) ended that thread and left the process waiting, its
+/// memory held: `victory warm` took it for a hung compiler after 3 minutes.
+pub fn end_on_stack_overflow() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    unsafe extern "system" fn ended(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes a live record.
+        if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == STACK_OVERFLOW as i32 {
+            // SAFETY: ends this process; little stack is needed.
+            unsafe { TerminateProcess(GetCurrentProcess(), STACK_OVERFLOW) };
+        }
+        0
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a handler that lives as long as the process, called first.
+    ONCE.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, Some(ended));
+    });
+}
+
+/// The memory `process` holds of its own, in MiB: what it has committed on
+/// Windows; under Wine its anonymous memory, in RAM and in swap.
+pub fn committed_mb(process: std::os::windows::io::RawHandle) -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut counters = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: a handle the caller holds, a structure of the size given.
+    let ok = unsafe { K32GetProcessMemoryInfo(process, &mut counters, counters.cb) } != 0;
+    ok.then_some(counters.PagefileUsage as u64 >> 20)
+}
+
+/// The machine's memory, in MiB: all of it, and how much is available now.
+pub fn ram_mb() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a structure of the size given.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok.then_some((status.ullTotalPhys >> 20, status.ullAvailPhys >> 20))
 }
 
 #[allow(clippy::type_complexity)]
@@ -467,6 +563,84 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_pipelines_count_under_their_fingerprint_only() {
+        let text = [
+            bad_line("k1", "f1", "hung for 180 s"),
+            "# a comment".into(),
+            "k0 hung for 180 s".into(),
+            bad_line("k2", "f2", "exit code: 3"),
+        ]
+        .join("\n");
+        assert_eq!(bad_keys(&text, "f1").collect::<Vec<_>>(), ["k1"]);
+        assert_eq!(bad_keys(&text, "f2").collect::<Vec<_>>(), ["k2"]);
+        // A line of before names no fingerprint (they are 16 hex digits).
+        assert_eq!(bad_keys(&text, "03c82a552696adc6").count(), 0);
+        // A run keeps out k1 (its line is of f1) and k0 and k2 (warm has
+        // not made them under f1); once warm made k0, only k1 and k2.
+        let mut out: Vec<_> = run_bad_keys(&text, "", "f1").into_iter().collect();
+        out.sort();
+        assert_eq!(out, ["k0", "k1", "k2"]);
+        let mut out: Vec<_> = run_bad_keys(&text, "f1 k0\nf2 k2\n", "f1").into_iter().collect();
+        out.sort();
+        assert_eq!(out, ["k1", "k2"]);
+    }
+
+    /// The test that runs out of stack, in a process of its own (see below).
+    const OVERFLOW_CHILD: &str = "VICTORY_TEST_OVERFLOW_CHILD";
+
+    #[test]
+    fn overflow_child() {
+        fn deeper(n: u64) -> u64 {
+            let here = std::hint::black_box([n; 64]);
+            if std::hint::black_box(n) == u64::MAX {
+                return here[0];
+            }
+            deeper(n + 1).wrapping_add(here[7])
+        }
+        if std::env::var_os(OVERFLOW_CHILD).is_none() {
+            return;
+        }
+        end_on_stack_overflow();
+        let t = std::thread::Builder::new().stack_size(256 << 10).spawn(|| std::hint::black_box(deeper(0))).unwrap();
+        let _ = t.join();
+        // Not reached: the overflow ends the process.
+        std::process::exit(7);
+    }
+
+    #[test]
+    fn a_stack_overflow_ends_the_process_with_its_code() {
+        let me = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(me)
+            .args(["pipeline::known::tests::overflow_child", "--exact", "--test-threads=1"])
+            .env(OVERFLOW_CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code().map(|c| c as u32), Some(STACK_OVERFLOW), "{status}");
+    }
+
+    #[test]
+    fn a_child_s_memory_and_the_machine_s_are_read() {
+        use std::os::windows::io::AsRawHandle;
+        let (all, free) = ram_mb().unwrap();
+        assert!(all >= free && free > 0, "{all} {free}");
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        let mut child = std::process::Command::new(cmd)
+            .args(["/d", "/c", "set /p x="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let held = committed_mb(child.as_raw_handle());
+        drop(child.stdin.take());
+        let _ = child.wait();
+        let held = held.unwrap();
+        assert!(held < all, "{held}");
+    }
 
     #[test]
     fn failed_open_retries_before_later_records() {

@@ -79,14 +79,30 @@ pub(crate) fn probe_level() -> u8 {
 /// since the flights' rules know shader writes only by the ranges copies
 /// declare. Do not combine 2 with late wait.
 ///
+/// Unset, it is 1 where the card's memory is the PC's
+/// ([`crate::host::shared::shared_memory`]: an integrated GPU) and 0
+/// elsewhere. There a copy of title memory is the same RAM twice and the
+/// work of keeping it up to date, and the probe on an Intel UHD under
+/// Wine (vkd3d-proton, Mesa) found private memory in place read and
+/// written right; views of sections (the page pool) were not, opened by
+/// their handle or by their address, so those windows stay copies.
+///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
 /// it). The title's heaps are allocated once and kept, and nothing of the
 /// kind was seen; [`title_memory_freeing`] is there for the runtime to
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    static ASKED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()));
+    // Not kept: the host decides the memory when it is made, after the
+    // first asks may have come.
+    asked.unwrap_or_else(|| level_for(None, crate::host::shared::shared_memory()))
+}
+
+/// [`level`] for a setting and whether the card's memory is the PC's.
+fn level_for(asked: Option<u8>, shared: bool) -> u8 {
+    asked.unwrap_or(u8::from(shared))
 }
 
 /// The most title memory in place at once, in bytes
@@ -846,6 +862,13 @@ pub(crate) struct Probe {
     /// A section made with `SEC_RESERVE` (as `xmem` makes the page pool)
     /// was refused.
     pub(crate) reserved_section_refused: bool,
+    /// A view of such a section, its pages committed, opened by its address
+    /// (`OpenExistingHeapFromAddress1`): the GPU reads what the CPU wrote
+    /// through the view, and the CPU reads there what the GPU wrote.
+    pub(crate) view_reads: bool,
+    pub(crate) view_writes: bool,
+    /// What the GPU wrote shows through a second view of the same pages.
+    pub(crate) view_shared: bool,
 }
 
 /// Tries the openings on memory of the probe's own, made the way `xmem`
@@ -877,14 +900,24 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     unsafe {
         private(&mut p, &mut rig);
         section(&mut p, &mut rig);
+        view_by_address(&mut p, &mut rig);
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
     }
     p.lines.push(format!(
         "VERDICT: private memory in place: reads {}, writes {}; the page pool's section in place: reads {}, writes {}, whatever the views do {}; \
-         a reserved section is refused {} (the pool must be made committed to be opened)",
-        p.part_reads, p.part_writes, p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused
+         a reserved section is refused {} (the pool must be made committed to be opened); a view of the pool opened by its address: reads {}, writes {}, \
+         seen through another view {}",
+        p.part_reads,
+        p.part_writes,
+        p.section_reads,
+        p.section_writes,
+        p.section_outlives_views,
+        p.reserved_section_refused,
+        p.view_reads,
+        p.view_writes,
+        p.view_shared
     ));
     p
 }
@@ -967,6 +1000,64 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
         drop(opened);
         let freed = mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE) != 0;
         p.lines.push(format!("  released after the heap went: {freed}"));
+    }
+}
+
+/// A view of a reserved section in a placeholder, as `xmem` maps the page
+/// pool, with its pages committed, opened by its address; and a second view
+/// of the same pages elsewhere, as the title maps physical pages twice.
+unsafe fn view_by_address(p: &mut Probe, rig: &mut Rig) {
+    const SIZE: usize = 16 * K64;
+    // SAFETY (the whole function): the section, placeholder and views made
+    // below, released before it returns.
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, SIZE as u32, std::ptr::null());
+        let hole = mem::VirtualAlloc2(process, std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
+        if handle.is_null() || hole.is_null() {
+            p.lines.push("a view of a reserved section by its address: none to try with".to_owned());
+            return;
+        }
+        let view = mem::MapViewOfFile3(handle, process, hole.cast(), 0, SIZE, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+        let twin = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, SIZE);
+        let committed = !view.Value.is_null() && !mem::VirtualAlloc(view.Value, SIZE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null();
+        if !committed || twin.Value.is_null() {
+            p.lines.push(format!("a view of a reserved section by its address: the view {} committed {committed}, a second view {}", !view.Value.is_null(), !twin.Value.is_null()));
+        } else {
+            let memory = view.Value.cast::<u8>();
+            // Pages 2..6 of the view, by their address.
+            let at = memory.add(2 * K64);
+            let opened = open(&rig.device, From::Part(at as usize, 4 * K64));
+            p.lines.push(format!("a view of a reserved section, its pages committed, opened by its address (OpenExistingHeapFromAddress1): {}", hr(&opened)));
+            if let Ok(heap) = &opened {
+                p.lines.push(format!("  {}", describe(heap)));
+                let placed = place(&rig.device, heap, 0, 4 * K64 as u64);
+                p.lines.push(format!("  a buffer placed in it: {}", hr(&placed)));
+                if let Ok(buffer) = &placed {
+                    fill(at, 4 * K64, 7);
+                    p.view_reads = rig.fetch(buffer, 0, 4 * K64).is_ok_and(|got| same(at, &got));
+                    let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0xa5).collect();
+                    let stored = rig.store(buffer, K64 as u64, &new).is_ok();
+                    p.view_writes = stored && same(at.add(K64), &new);
+                    p.view_shared = stored && same(twin.Value.cast::<u8>().add(3 * K64), &new);
+                    p.lines.push(format!(
+                        "  the GPU reads the view's bytes {}; the CPU reads through the view what the GPU wrote {}; and through a second view of the same pages {}",
+                        p.view_reads, p.view_writes, p.view_shared
+                    ));
+                }
+                drop(placed);
+            }
+            drop(opened);
+        }
+        if !twin.Value.is_null() {
+            mem::UnmapViewOfFile(twin);
+        }
+        if !view.Value.is_null() {
+            mem::UnmapViewOfFile2(process, view, 0);
+        }
+        mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+        windows_sys::Win32::Foundation::CloseHandle(handle);
     }
 }
 
@@ -1458,6 +1549,38 @@ pub(crate) mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+    }
+
+    #[test]
+    fn in_place_is_on_by_default_only_where_the_card_s_memory_is_the_pc_s() {
+        assert_eq!(level_for(None, true), 1);
+        assert_eq!(level_for(None, false), 0);
+        assert_eq!(level_for(Some(0), true), 0);
+        assert_eq!(level_for(Some(2), false), 2);
+    }
+
+    /// The probe on this PC's own card (`VICTORY_TEST_CARD_PROBE=1`; left
+    /// out otherwise): what its driver makes of title memory in place.
+    #[test]
+    fn the_card_s_driver_is_probed_when_asked() {
+        if std::env::var_os("VICTORY_TEST_CARD_PROBE").is_none_or(|v| v != "1") {
+            return;
+        }
+        let _turn = crate::indirect::tests::warp_turn();
+        let device = victory_shader::emit::host::create_preferred_device().expect("a card");
+        let probe = probe(&device, &|| None, 64);
+        for line in &probe.lines {
+            eprintln!("in place probe: {line}");
+        }
+        eprintln!(
+            "part reads {} writes {}, section reads {} writes {}, outlives views {}, reserved refused {}",
+            probe.part_reads,
+            probe.part_writes,
+            probe.section_reads,
+            probe.section_writes,
+            probe.section_outlives_views,
+            probe.reserved_section_refused
+        );
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that

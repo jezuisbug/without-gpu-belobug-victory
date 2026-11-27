@@ -8,6 +8,9 @@
 #   --ray-tracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 #   --fsr-4k P      PC FidelityFX 4.1.2 at 3840x2160, P quality, balanced or performance
 #                   (AMD's amd_fidelityfx_upscaler_dx12.dll in VICTORY_FIDELITYFX_DIR; README.md)
+#   --low-ram       for a PC whose GPU uses the RAM (an integrated one) and runs out of it:
+#                   streamed textures capped at 512, title-memory windows cut on a 1 MiB grid
+#                   from the asked address on (more copying, less RAM); docs/linux.md
 #   --series-s      the Series S profile (`victory run --console series-s`): 1080p output,
 #                   lighter on the card, a softer picture; the one for an integrated GPU
 #   --build B       diag (the default, the build all measurements are of) or release
@@ -38,7 +41,7 @@ proton_prefix=${VICTORY_PROTON_PREFIX:-$HOME/.local/share/victory/proton}
 tools_wine=${VICTORY_TOOLS:-$HOME/.local/share/victory/tools}/wine/bin/wine
 [[ -x $tools_wine ]] || tools_wine=wine
 wine=${VICTORY_WINE:-$tools_wine}
-exe='' safe=0 rt=0 fsr='' console=series-x build=diag dry=0 log='' tee=0 warm=0
+exe='' safe=0 rt=0 fsr='' console=series-x build=diag dry=0 log='' tee=0 warm=0 low_ram=0
 more=()
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -46,6 +49,7 @@ while [[ $# -gt 0 ]]; do
         --safe) safe=1; shift ;;
         --ray-tracing) rt=1; shift ;;
         --series-s) console=series-s; shift ;;
+        --low-ram) low_ram=1; shift ;;
         --fsr-4k) fsr=${2:?--fsr-4k needs quality, balanced or performance}; shift 2 ;;
         --build) build=${2:?--build needs diag or release}; shift 2 ;;
         --set) more+=("${2:?--set needs KEY=VALUE}"); shift 2 ;;
@@ -53,7 +57,7 @@ while [[ $# -gt 0 ]]; do
         --tee) tee=1; shift ;;
         --dry-run) dry=1; shift ;;
         --warm) warm=1; shift ;;
-        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -94,6 +98,9 @@ else
     settings[VICTORY_THIN]=1; settings[VICTORY_JOIN_PARTS]=8; settings[VICTORY_UPLOAD_AHEAD]=1
 fi
 [[ $rt == 1 ]] && settings[VICTORY_BVH_BUILDER]=1
+if [[ $low_ram == 1 ]]; then
+    settings[VICTORY_TEXTURE_MAX]=512; settings[VICTORY_WINDOW_KB]=1024; settings[VICTORY_WINDOW_TAILS]=1
+fi
 [[ -n $fsr ]] && settings[VICTORY_FSR_4K]=$fsr
 declare -A given=()
 for kv in "${more[@]}"; do

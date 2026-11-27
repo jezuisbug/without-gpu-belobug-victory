@@ -69,6 +69,10 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Whether a loop sends lanes past its limit out of the program
+    /// (`abort_block`).
+    #[cfg(test)]
+    pub limit_aborts: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -403,6 +407,8 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Where loops closed by a plain jump meet [`LOOP_LIMIT`].
+    limits: LimitExits,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -410,9 +416,101 @@ struct Lower<'a> {
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
 /// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
+/// loop: through the back edge's own branch where that is a branch, else
+/// through an exit of the loop ([`limit_exits`]). Only a loop with neither
+/// sends it out of the program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// Where the lanes past [`LOOP_LIMIT`] leave the loops closed by a plain
+/// jump (`s_branch` back to the header), as [`limit_exits`] finds them.
+#[derive(Debug, Default)]
+pub(super) struct LimitExits {
+    /// By IR block: the header of the loop whose limit that block's lane
+    /// branch tests, and the successor that leaves the loop.
+    at: HashMap<usize, (usize, usize)>,
+    /// The jumps back that test nothing: their loop meets its limit at
+    /// one of its exits.
+    counted_only: HashSet<usize>,
+}
+
+/// For each loop closed by a plain jump, the lane branch out of it that
+/// ends every iteration (its block dominates each such jump), the latest in
+/// reverse postorder: lanes past the limit take the way out there, as they
+/// do in a loop whose back edge is a branch. The jump only counts.
+///
+/// Without it the jump tested the limit and sent those lanes to the
+/// program's one end (`abort_block`): an edge out of every loop around it,
+/// into a block that every loop of the program shared (18 in one compute
+/// shader of 122 blocks). vkd3d-proton 3.1's DXIL-to-SPIR-V structuriser
+/// (dxil-spirv) recursed without end on such programs; on an Intel UHD under
+/// Wine (Mesa) the compile of 27 of a run's compute pipelines ran out of
+/// stack that way, and Mesa's compiler crashed on others. A loop with no
+/// such exit keeps the test.
+pub(super) fn limit_exits(p: &Program, st: &Structured) -> LimitExits {
+    let mut out = LimitExits::default();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rpo[b] = n;
+    }
+    let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        match idom[b] {
+            d if d == b || d == usize::MAX => return false,
+            d => b = d,
+        }
+    };
+    // As the lowering tells them (`counters`, `exit`).
+    let back = |from: usize, to: usize| rpo[from] != usize::MAX && rpo[to] <= rpo[from];
+    for &h in &order {
+        let latches: Vec<usize> = p.blocks[h].preds.iter().copied().filter(|&q| back(q, h)).collect();
+        let jumps: Vec<usize> = latches
+            .iter()
+            .copied()
+            .filter(|&q| st.exits[q] == LaneExit::Jump(h))
+            .collect();
+        if jumps.is_empty() || !latches.iter().all(|&q| dominates(h, q)) {
+            continue;
+        }
+        let mut inside = vec![false; p.blocks.len()];
+        inside[h] = true;
+        let mut work = latches;
+        while let Some(b) = work.pop() {
+            if !inside[b] {
+                inside[b] = true;
+                work.extend(p.blocks[b].preds.iter().copied().filter(|&q| rpo[q] != usize::MAX));
+            }
+        }
+        let site = order
+            .iter()
+            .copied()
+            .filter(|&b| inside[b] && !out.at.contains_key(&b))
+            .filter_map(|b| {
+                let LaneExit::Branch { taken, not_taken, .. } = st.exits[b] else {
+                    return None;
+                };
+                if back(b, taken) || back(b, not_taken) {
+                    return None;
+                }
+                let leaves = match (inside[taken], inside[not_taken]) {
+                    (true, false) => not_taken,
+                    (false, true) => taken,
+                    _ => return None,
+                };
+                jumps.iter().all(|&q| dominates(b, q)).then_some((b, leaves))
+            })
+            .last();
+        if let Some((b, leaves)) = site {
+            out.at.insert(b, (h, leaves));
+            out.counted_only.extend(jumps);
+        }
+    }
+    out
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -1647,6 +1745,15 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the host's shaders run on AMD RDNA hardware ([`set_host_rdna`]).
+pub(super) fn host_is_rdna() -> bool {
+    #[cfg(test)]
+    if let Some(bits) = TEST_RDNA.get() {
+        return bits != 0;
+    }
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
@@ -2101,8 +2208,10 @@ impl<'a> Lower<'a> {
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a
-        // plain jump (a lane still in it at the iteration limit leaves the
-        // program there, `abort_block`).
+        // plain jump that tests the limit itself (a lane still in it at the
+        // iteration limit leaves the program there, `abort_block`; where an
+        // exit of the loop tests it, `limit_exits`, the lane goes on past
+        // the loop).
         let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
@@ -2113,12 +2222,13 @@ impl<'a> Lower<'a> {
                 let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
                 at(from) != usize::MAX && at(to) <= at(from)
             };
+            let limits = limit_exits(p, x.st);
             let cut_short = x
                 .st
                 .exits
                 .iter()
                 .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)) && !limits.counted_only.contains(&b));
             let all = all_lane_blocks(x.st);
             (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
@@ -2296,6 +2406,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            limits: LimitExits::default(),
         }
     }
 
@@ -2963,6 +3074,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.limits = limit_exits(p, self.x.st);
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -3048,6 +3160,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            limit_aborts: self.abort.is_some(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -13520,9 +13634,15 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.limits.counted_only.contains(&b) {
+                    // An exit of the loop tests the limit (`limit_exits`).
+                    let _ = self.count(t);
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -13551,6 +13671,20 @@ impl<'a> Lower<'a> {
                             .map_err(|w| unsupported(offset, w))?;
                         (c, taken, not_taken)
                     }
+                };
+                // A loop closed by a plain jump is left here at the
+                // iteration limit (`limit_exits`).
+                let cond = match self.limits.at.get(&b) {
+                    Some(&(h, leaves)) => {
+                        let (count, _) = self.counters[&h];
+                        let limit = self.limit();
+                        let (p, op) = if leaves == taken { (pred::IUGE, Bin::Or) } else { (pred::IULT, Bin::And) };
+                        let c = self.cur;
+                        let test = self.s.m.cmp(c, p, count, limit);
+                        self.s.m.tag(test, Tag::Counter);
+                        self.s.m.bin(c, op, cond, test)
+                    }
+                    None => cond,
                 };
                 // A back edge is taken only below the iteration limit.
                 let back =
@@ -13611,12 +13745,31 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let next = self.count(to);
+        let limit = self.limit();
+        let over = self.s.m.cmp(self.cur, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// A back edge to header `to`: the count goes up (the result).
+    fn count(&mut self, to: usize) -> V {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        next
+    }
+
+    /// [`LOOP_LIMIT`] for this program, as a constant.
+    fn limit(&mut self) -> V {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -13634,15 +13787,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
-        let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.tag(over, Tag::Counter);
-        over
+        self.s.m.i32(limit)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -14040,6 +14185,63 @@ mod tests {
             mesh_stride: 0,
         })
         .map(|_| ())
+    }
+
+    /// Two loops closed by a plain jump, one in the other, each left by a
+    /// branch in its middle: lanes past the iteration limit leave each loop
+    /// through that branch, and no edge goes out of both loops into one end
+    /// of the program (`limit_exits`).
+    #[test]
+    fn loops_closed_by_a_jump_meet_their_limit_at_their_own_exit() {
+        let words = [
+            0xBE80_0380, // 0: s_mov_b32 s0, 0
+            0x8000_8100, // 4: s_add_u32 s0, s0, 1 (the outer loop)
+            0x8001_8101, // 8: s_add_u32 s1, s1, 1 (the inner loop)
+            0xBF06_8001, // 12: s_cmp_eq_u32 s1, 0
+            0xBF85_0001, // 16: s_cbranch_scc1 -> 24
+            0xBF82_FFFC, // 20: s_branch -> 8
+            0xBF06_8000, // 24: s_cmp_eq_u32 s0, 0
+            0xBF85_0001, // 28: s_cbranch_scc1 -> 36
+            0xBF82_FFF8, // 32: s_branch -> 4
+            S_ENDPGM,    // 36
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let limits = super::limit_exits(&p, &st);
+        let at = |b: usize| p.blocks[b].offset;
+        // (the branch's block, the loop's header, the way out)
+        let mut sites: Vec<_> = limits.at.iter().map(|(&b, &(h, out))| (at(b), at(h), at(out))).collect();
+        sites.sort_unstable();
+        assert_eq!(sites, [(8, 8, 24), (24, 4, 36)]);
+        let mut jumps: Vec<_> = limits.counted_only.iter().map(|&b| at(b)).collect();
+        jumps.sort_unstable();
+        assert_eq!(jumps, [20, 32]);
+        let lowered = lower_with(&words, vec![], vec![]).unwrap();
+        assert!(!lowered.limit_aborts, "no lane leaves the program at the limit");
+    }
+
+    /// A loop closed by a plain jump whose only way out does not end every
+    /// iteration keeps the jump's own test.
+    #[test]
+    fn a_jump_closed_loop_without_an_exit_on_every_path_keeps_its_test() {
+        let words = [
+            0xBE80_0380, // 0: s_mov_b32 s0, 0
+            0x8000_8100, // 4: s_add_u32 s0, s0, 1 (the loop)
+            0xBF06_8000, // 8: s_cmp_eq_u32 s0, 0
+            0xBF85_0002, // 12: s_cbranch_scc1 -> 24 (past the way out)
+            0xBF06_8500, // 16: s_cmp_eq_u32 s0, 5
+            0xBF85_0001, // 20: s_cbranch_scc1 -> 28 (the way out)
+            0xBF82_FFFA, // 24: s_branch -> 4
+            S_ENDPGM,    // 28
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let limits = super::limit_exits(&p, &st);
+        assert!(limits.at.is_empty() && limits.counted_only.is_empty(), "{limits:?}");
+        let lowered = lower_with(&words, vec![], vec![]).unwrap();
+        assert!(lowered.limit_aborts);
     }
 
     /// Lowers a compute program with the root parameters `layout` (in user

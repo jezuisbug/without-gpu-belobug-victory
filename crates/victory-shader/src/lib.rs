@@ -28,7 +28,9 @@ pub mod structure;
 /// how many came out different: if any did, the bump was due.
 ///
 /// 2: one return block per program (`Module::unify_returns`).
-pub const TRANSLATOR_VERSION: u32 = 2;
+/// 3: a loop closed by a plain jump meets its iteration limit at one of its
+/// exits (`emit::lower::limit_exits`).
+pub const TRANSLATOR_VERSION: u32 = 3;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
