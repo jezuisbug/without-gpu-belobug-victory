@@ -1,0 +1,461 @@
+# VIctory on Linux
+
+VIctory runs on Linux the way it runs on Windows: the same `victory.exe`,
+built from Linux and started under Wine or Proton, with vkd3d-proton turning
+Direct3D 12 into Vulkan. This is not yet tested with a title on Linux. The
+build, the scripts and the native tests are.
+
+## Why Wine, and not a native port
+
+The loader (docs/architecture.md) hands the title's image to the *Windows*
+loader, which maps it, relocates it, gives it static TLS and registers its
+unwind tables. Imports VIctory does not implement go to the host's own DLLs
+(`kernel32`, `ws2_32`, `ucrtbase` and others), and the title's code calls into
+them directly. On Linux, Wine is what provides all of that. A native port would
+have to reimplement the PE loader and that API surface, which is Wine's job.
+Upstream already has code paths for Wine (`xmem::on_wine`, the WARP and
+vkd3d-proton notes in `victory-gpu`), from people who ran it under Proton.
+
+## What the PC needs
+
+`python3 scripts/linux/check.py` checks all of this and needs nothing else
+installed:
+
+- **CPU with AVX2** (the title is built for Zen 2).
+- **A Vulkan GPU, best with `VK_EXT_mesh_shader`.** The title draws much of
+  its world with mesh shaders. On a GPU without them VIctory emulates them
+  with compute programs and plain draws ([mesh-emulation.md](mesh-emulation.md)),
+  which is slower. Cards that have them: AMD RDNA 2 or newer on RADV (what
+  this fork is tuned for), NVIDIA Turing or newer, Intel Arc. Integrated
+  Intel UHD/Iris Xe graphics (11th to 14th generation Core) and AMD cards
+  before RDNA 2 do not.
+  Ray tracing (`--ray-tracing`) also needs `VK_KHR_ray_query`.
+- **Memory:** the title keeps about 30 GB of private memory and 10.5 GB of
+  VRAM (README.md), so 64 GB of RAM is recommended, as on Windows. An
+  integrated GPU takes its memory from the same RAM; VIctory then lets go of its caches as the RAM runs low ("RAM on
+  an integrated GPU" below).
+- A current Wine with vkd3d-proton, or Proton (GE-Proton, Proton
+  Experimental). Newer is better here, because VIctory uses recent memory APIs
+  (placeholders, `MapViewOfFile3`). With `/dev/ntsync` in the kernel, recent
+  Wine and Proton builds synchronise faster.
+
+## Install the tools (no root needed)
+
+```bash
+scripts/linux/tools.sh
+```
+
+This puts the following into `~/.local/share/victory/tools`, at pinned
+versions (the downloaded DLLs are checked against their SHA-256):
+
+- a portable Wine (Valve's Proton branch, WoW64);
+- vkd3d-proton;
+- DXVK, for its `dxgi.dll`;
+- Microsoft's `d3dcompiler_47.dll`, from Mozilla's fxc2 repository, the
+  same file winetricks installs;
+- Microsoft's DirectX shader compiler.
+
+It also installs cargo-xwin and makes the Wine prefix.
+
+Wine's own copies of the two DLLs do not work for VIctory:
+
+- **Wine's `dxgi.dll` makes no swap chain on vkd3d-proton's queue.** It falls
+  back to wined3d and crashes at the title's first frame (`wined3d.dll`,
+  reading address 0, after `IWineDXGISwapChainFactory not implemented`).
+- **Wine's `d3dcompiler_47.dll` drops `[RootSignature]`.** Every compute
+  shader of ours takes its root signature from there, among them the
+  indirect argument clamp. Without it, the indirect draws are lost (`the card
+  is not kept awake ... 0x80004005` is the first sign).
+
+`scripts/linux/test-wine.sh victory-gpu --test platform` checks both, and
+`check.py` reads which DLLs the prefix overrides. `build.sh` also puts
+`d3dcompiler_47.dll` beside `victory.exe`, so a Proton prefix gets it
+too.
+`scripts/play.sh` and `scripts/linux/prefix.sh` find this Wine without
+`VICTORY_WINE`. `clang-cl` and `llvm-lib` must come from the system LLVM
+(`sudo apt install clang llvm`). Versioned names such as `clang-cl-21` are
+fine.
+
+## Build
+
+```bash
+scripts/linux/build.sh                # diag build; `release` for the plain one
+```
+
+The executable is `target/x86_64-pc-windows-msvc/diag/victory.exe`. cargo-xwin
+downloads Microsoft's CRT and Windows SDK libraries on first use (accepting
+Microsoft's license for them, as installing the MSVC build tools on Windows
+does). `lld-link` comes from LLVM if it is installed, otherwise from the Rust
+toolchain's `rust-lld`. `blake3` gets `clang-cl` and so uses its GNU-syntax
+assembly; MSVC's would need `ml64.exe`.
+
+## Run
+
+Copy `victory.example.toml` to `victory.toml` and point it at your files. Linux
+paths work (`game_dir = '/home/you/victory-data/game'`), as do Wine's
+(`'Z:\home\you\...'`). As on Windows, every path must be outside this folder.
+
+**With Proton** (vkd3d-proton and DXVK built in):
+
+```bash
+VICTORY_PROTON=~/.steam/steam/compatibilitytools.d/<a Proton folder> \
+    scripts/play.sh --exe <path of your own copy's executable>
+```
+
+Its prefix is `~/.local/share/victory/proton` (`VICTORY_PROTON_PREFIX`).
+
+**With Wine:** make a prefix with vkd3d-proton once. Wine's own `d3d12` lacks
+shader model 6.6 and mesh shaders.
+
+```bash
+scripts/linux/prefix.sh <unpacked vkd3d-proton release> [<unpacked DXVK release>]
+scripts/play.sh --exe <path of your own copy's executable>
+```
+
+The prefix is `WINEPREFIX` (default `~/.local/share/victory/prefix`), and the
+Wine binary is `VICTORY_WINE` (default `wine`).
+
+`scripts/play.sh` takes the options of `play.ps1` (`--safe`, `--ray-tracing`,
+`--fsr-4k quality|balanced|performance`, `--build`, `--set KEY=VALUE`) and sets
+the same switches. `--series-s` starts the Series S profile (`victory run
+--console series-s`: 1080p output, about 5 ms faster on the 7900 XTX), the one
+to try first on an integrated GPU; like `play.ps1`, it names the `VICTORY_*` values left in the
+shell that it drops (pass them with `--set`). `--fsr-4k` needs AMD's
+`amd_fidelityfx_upscaler_dx12.dll` in `VICTORY_FIDELITYFX_DIR` (README.md) and
+an AMD card that runs FSR 4; on an Intel GPU it cannot. It also sets
+`MESA_SHADER_CACHE_MAX_SIZE=16G`, since Mesa's 1 GiB default is too small for
+the title's pipelines. `--dry-run` prints the environment and the command
+without running anything. Caches and saves default to `%LOCALAPPDATA%\victory`
+inside the prefix; set `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` (Linux paths
+are fine) to keep them elsewhere.
+
+To keep a run's log, `--log FILE`:
+
+- Everything the run prints is added to the end of FILE: VIctory's log,
+  Wine, vkd3d-proton and DXVK. Each run gets a line at its start (the build,
+  the title's path, the settings) and one at its end (the exit status, and
+  whether Ctrl+C stopped it).
+- Nothing goes to the terminal: follow the file with `tail -f FILE`, or add
+  `--tee` to see it on the terminal as well.
+- A plain `>> FILE` gets only standard output. The log is on standard error,
+  and on a terminal Wine breaks its lines at the console's width.
+
+```bash
+scripts/play.sh --exe <path of your own copy's executable> --log logs.log
+```
+
+## Native Linux builds
+
+The platform-level crates build and test natively: `cargo test --workspace`
+runs the shader translator, the texture and audio formats, the PE reader and
+the replay tests. `victory inspect`, `census` and `translate` work natively too.
+`translate --validate` and `--pipelines` need `dxil.dll` and D3D12, so they say
+so and stop. `victory run` exists only in the Windows build. Tests that need
+Windows (reading the test executable as a PE image, Windows paths, host
+dialogs) are compiled only there.
+
+## Tests on this PC's GPU
+
+```bash
+scripts/linux/test-wine.sh victory-shader              # all of the translator's tests
+scripts/linux/test-wine.sh victory-shader mesh_emu     # a filter, as for cargo test
+```
+
+`--test <file>` runs an integration test instead, such as `victory-gpu
+--test platform`.
+
+This builds the Windows-target tests and runs them under Wine. Direct3D 12
+goes to vkd3d-proton and the GPU, and `dxil.dll` validates the translated
+shaders. The script also sets two things:
+
+- Tests written for WARP, which Wine does not have, run on the GPU
+  (`VICTORY_WARP_TESTS_ON_HARDWARE=1`).
+- A crate's own tests use Wine's `dxgi.dll` (`WINEDLLOVERRIDES=dxgi=b`). They
+  make a DXGI factory each, and with DXVK's (a Vulkan instance per factory)
+  the process crashed after about 200 tests. They present nothing. The
+  integration tests (`--test`) keep DXVK's.
+
+Results on an Intel UHD (Alder Lake) GPU (2026-11-26):
+
+- `victory-shader`: all 288 pass. The run skips the half of
+  `stub_pipeline_is_created` that expects the runtime to refuse an unsigned
+  shader, because vkd3d-proton checks no signatures.
+- `victory-gpu`: 330 of 331 pass. Five of the six earlier failures were
+  bugs under Wine, fixed ("Stutter under Wine" below). The one left,
+  `views_are_made_beside_the_heap_and_copied_in`, compares the bytes behind
+  two descriptor handles. Their layout is the driver's: under vkd3d-proton
+  a shader-visible slot reads as zeros. The views themselves are copied
+  with `CopyDescriptorsSimple`, and no other code reads those bytes.
+- `victory-hle`: all 152 pass.
+  - Wine's `ws2_32.dll` has no `WSAConnectByList` and no `GetAddrInfoExA`.
+    Their overrides called the host's through `host!`, which stops the run
+    when the host lacks the function. They now fail the call instead: the
+    first with `WSAEOPNOTSUPP`, the second with "not found" (`host_maybe!`).
+    Every other `host!` function is in Wine's DLLs (checked with `winedump`).
+  - Under Wine, `a_kept_blob_past_the_link_limit_is_copied` skips its
+    NTFS-only half: a Linux folder allows far more than 1,024 links to a
+    file.
+- `victory-core`, `victory-formats`, `victory-game`, `victory-loader`,
+  `victory-pe` and `victory-pipeline` all pass.
+
+### Intel's integrated GPUs
+
+- **Wave width.** They pick each compute program's wave width, at 8, 16 or 32
+  lanes. Programs with wave operations are given `WaveSize(32)` there
+  (`set_host_min_wave`; docs/mesh-emulation.md).
+- **No doubles** (no `DoublePrecisionFloatShaderOps`). The only doubles
+  translated programs use are the console's whole-wave `v_add_f64` sums,
+  which are then made from 32- and 64-bit integers (`soft_f64.rs`,
+  `set_host_doubles`):
+  - each lane's double goes on the grid of the wave's largest exponent,
+    with three guard bits, the lowest one sticky;
+  - 32-bit wave sums add it up in three pieces;
+  - the total is rounded once, to nearest even.
+
+  Two doubles add correctly rounded. A wave's sum is the exact sum rounded
+  once, where the console's tree of adds rounds after each add, so the two
+  can differ in the last bit. `whole_wave_f64_sum_and_cvt_f32_f64` checks 19
+  cases on the GPU, with lanes of different exponents and signs.
+  `VICTORY_SOFT_DOUBLES=1` uses the integer form on any GPU, to compare.
+- **No barycentrics.** Mesa 26.0 does not give these GPUs
+  `VK_KHR_fragment_shader_barycentric`. vkd3d-proton refuses every pipeline
+  whose pixel shader reads them ("Attempting to use barycentrics ... not
+  supported", returned as `E_INVALIDARG`). The translator needs them where
+  a console pixel shader reads its i and j itself, or an attribute at each
+  vertex (`SV_Barycentrics`, `GetAttributeAtVertex`).
+
+  The fallback (`emit/bary.rs`, 2026-11-26) works so: on a host without
+  `BarycentricsSupported`, such a pixel shader reads inputs of its own
+  instead.
+  - `VICTORYBARY`: the weights, interpolated in the mode they were read in.
+  - `VICTORYV1_<name>` and `VICTORYV2_<name>`: vertex 1's and 2's values,
+    constant. Vertex 0 is the flat input itself.
+
+  The stage before writes them:
+  - For vertex and pixel shaders, a geometry shader of ours
+    (`barycentric_gs`) does it. It passes the vertex shader's outputs on,
+    and adds (1, 0, 0), (0, 1, 0), (0, 0, 1) at the three vertices and the
+    other vertices' values.
+  - For an emulated mesh program, its vertex shader does it, as it knows
+    the corner it draws.
+
+  Both are exact, not an estimate. The GPU tests draw them on this Intel
+  GPU: `first_half_values_render_on_hardware_and_warp` and
+  `emulated_triangles_feed_the_barycentrics_fallback`.
+
+  It has limits:
+  - It covers triangles only. Points and lines with such a pixel shader are
+    still refused, and so is a native mesh pipeline (on a host with mesh
+    shaders but without barycentrics, `VICTORY_MESH_EMULATION=1`).
+  - The copies take registers: a pixel shader past 32 of them is refused.
+
+  `VICTORY_BARYCENTRICS=0` uses the fallback on any GPU, to compare.
+- **Pipelines the driver cannot compile.** The driver refuses some
+  pipelines with `VK_ERROR_UNKNOWN` (`VkResult -13`). vkd3d-proton
+  reports this as `E_FAIL` for compute pipelines and as `E_OUTOFMEMORY` for
+  graphics ones, so an "Out of memory" there is not about memory. Their
+  draws and dispatches are dropped, as for any pipeline the host refuses.
+  One cause is found and fixed (2026-11-26, translator version 2): a
+  program with more than one `ret`, one of them on a loop's way out.
+  dxil-spirv then gave the loop a merge block nothing reaches, and Mesa's
+  SPIR-V parser (every Mesa driver, RADV too) refused the result with
+  "Unrecognized branch". The translator now gives every program one return
+  block, as DXC does (`Module::unify_returns`); the upstream test
+  `a_first_lane_read_of_a_wave_alike_sum_under_a_wave_alike_loop` shows
+  it. To tell whether a refused pipeline failed there, set
+  `MESA_SPIRV_FAIL_DUMP_PATH=<folder>`: Mesa writes each program its
+  parser refused into it.
+- **dxil-spirv can crash.** vkd3d-proton turns DXIL into SPIR-V with
+  dxil-spirv. Its control-flow structurizer can stop the process on some
+  programs: a null read under `CreateComputePipelineState`, in the code
+  that makes its `.impossible-ladder` blocks. vkd3d-proton 3.1, the newest,
+  does it. Ladder blocks are what it makes for loops with several ways
+  out, so the single return block may have removed this too; that is not
+  verified. On the pipeline workers such a null read is now caught
+  (`VICTORY_COMPILER_GUARD`, from the Belobug fork): the pipeline is left
+  out, named in `warm-bad.txt` beside the pipeline library, and the run
+  goes on. The same goes for `abort()` (an assertion, an unhandled C++
+  exception, memory that ran out) in ucrt, which `d3d12core.dll` uses.
+  And for a crash in the driver itself, on the Linux side: winevulkan
+  then ends the process with `ExitProcess(3)`, which says "Exception ...
+  in Unix call" only when `WINEDEBUG` shows errors. Two runs on this
+  Intel iGPU (Mesa's ANV) ended so, both making the same compute pipeline.
+  winevulkan's import of `ExitProcess` is pointed at the guard. Inside a
+  compile on a worker, the pipeline is left out and named in
+  `warm-bad.txt`, and the next run does not make it. Anywhere else the
+  log says "winevulkan ends the process" and the run ends as before. The
+  driver may still hold a lock of its own from the call that failed; if
+  later compiles hang, the next run starts without that pipeline.
+
+### How a run ended
+
+The shell's status is the low byte of the process's exit code. Measured
+under this Wine (`crash::tests::an_abort_says_who_called_it`):
+- 5: an access violation (0xC0000005).
+- 9: a fail-fast (0xC0000409). ucrt's `abort()` ends so once a
+  `SIGABRT` handler has returned, as ours does.
+- 3: `abort()` with no handler (ucrt's, before ours is set), msvcrt.dll's
+  `abort()` (Wine's own DLLs use that runtime), or an exit with code 3
+  (`_exit`, `ExitProcess`).
+
+Each of these leaves a line in the log:
+- An exception: the crash report ("first-chance exception",
+  "unhandled exception").
+- `abort()` in either runtime: "victory: abort() in the C runtime (ucrt
+  or msvcrt.dll) on thread ...", with the chain of callers as
+  `module+offset`.
+- An exit the title asks for: "title exits", "title exits at once
+  (_exit)", "title ends the process (ExitProcess)", "title terminates the
+  process", "title fails fast", "title ends with a fatal message".
+
+- Any end in user mode, whoever asks for it (a host DLL, a runtime
+  whose `SIGABRT` handler was put back to the default, the system for an
+  exception no one handled): "victory: the process ends with code N
+  through ...", once, with the callers. It comes from
+  `ntdll!NtTerminateProcess`, where every end passes
+  (`crates/victory-loader/src/ending.rs`; `VICTORY_REPORT_END=0`: not
+  done).
+
+If none of these lines appears, the end came from the Linux side of Wine
+or from outside the process.
+
+### Sound that breaks while loading
+
+The console decodes XMA in hardware. Here a thread of ours does it, at
+the highest normal priority (`VICTORY_XMA_PRIORITY=0`: normal). Wine
+raises a thread's priority only where the user may: an `RLIMIT_NICE`
+above 0 (`ulimit -e`, `/etc/security/limits.conf`). Every ten seconds
+with a break, the log says how often voices' rings ran dry ("XMA
+decoding over ...") and the longest wait between two passes of the
+decoder:
+- dry rings with short waits: the title read sound faster than it was
+  given input;
+- with long waits: the decoder did not get the CPU.
+
+### RAM on an integrated GPU
+
+The card's memory there is the PC's, but the rules for it were made for a
+card of its own. Measured on this PC (Intel UHD, 30.5 GiB, Wine with
+vkd3d-proton), with no title:
+
+- The budget the system gives the card is at most 21,115 MB. The rules keep
+  idle textures while the card's memory in use is under 88 % of it, and
+  keep making host textures under 90 %. So up to 18.6 GB of caches could
+  stay in the RAM the title needs.
+- Under DXVK the budget follows the free RAM: it is the smaller of
+  21,115 MB and nine tenths of the free RAM. Holding 8 GiB more, the budget
+  was 17,650 MB with 19,611 MB free.
+- What is in use read 0 MB, with DXVK's `dxgi.dll` and with Wine's, even
+  after vkd3d-proton had made 1 GB. So under Wine those limits were never
+  reached at all.
+- Big title buffers got a copy in the card's memory (`shadow::cards`). On a
+  card of its own that saves the bus. Here it took the PC's memory four
+  times: the title's bytes, the CPU's side, the card's side and its twin.
+- D3D12's `UMA` reads false under vkd3d-proton for every device, so it
+  cannot tell an integrated GPU.
+
+What VIctory does now (`crates/victory-gpu/src/host/shared.rs`):
+
+- It asks whether the card's memory is the PC's: D3D12's `UMA`, then under
+  Wine Vulkan's device type for the same vendor and device. The log says
+  "the card's memory is the PC's" and how it knew.
+- There, what is "in use" of the card is how near the PC is to running out.
+  It is the share of the budget by which the free RAM beyond a reserve
+  falls short of the largest budget given so far:
+  - The reserve is an eighth of the RAM, at least 2 GiB (3.8 GiB here).
+  - Measuring against the largest budget means the limits come at the same
+    free RAM, whether the budget stays put or follows the free RAM.
+  - The free RAM is asked for at most every 250 ms. Under Wine its value
+    changes about once a second.
+
+  Here, idle textures are let go once less than 6.3 GiB is free. No new
+  host textures are made past the first 2 GiB once less than 5.9 GiB is
+  free. With more free, the caches stay, which saves remaking them.
+- No card copies of title buffers.
+
+Settings (`scripts/play.sh --set K=V`):
+
+- `VICTORY_SHARED_MEMORY=1` or `0` says outright whether the memory is
+  shared.
+- `VICTORY_RAM_RESERVE_MB` sets the reserve.
+- `VICTORY_CARD_BUFFERS=1` brings back the card copies.
+- `VICTORY_TEXTURE_BUDGET_MB` sets a fixed limit on host textures, on any
+  GPU.
+- `VICTORY_TEXTURE_MAX` (from the Belobug fork) caps the side of streamed
+  textures by leaving out their largest levels: unset, 1024, then 512 from
+  92 % and 256 from 97 % of the budget in use. On an integrated GPU that
+  "in use" is the RAM measure above, so the cap comes down as the free RAM
+  nears the reserve. `--set VICTORY_TEXTURE_MAX=512` holds it lower from
+  the start, for less RAM and a softer picture.
+
+The HUD (`--set VICTORY_PANEL=1`, F3 shows and hides it) shows on an
+integrated GPU the bytes it holds, marked "in RAM", not that measure:
+Wine counts nothing in use there.
+
+Measured and left as they are:
+
+- Command lists: 600 host lists take 40 MB. Recording and running 64 lists
+  of 50,000 copies each grew the working set by 12 MB (private memory by
+  1 MB), which stayed the same after their reset and after they were gone.
+- In place (`VICTORY_INPLACE=1`): the card reads the title's own memory
+  where the copies are now. A probe on this GPU, without the title, found
+  that it works for private memory and not for shared sections. It stays
+  off by default and can be tried with `--set VICTORY_INPLACE=1`.
+
+On a card of its own under Wine, what is in use may read 0 MB the same way.
+That was not measured here. If it does, nothing lets go of the card's
+memory before the budget, and `VICTORY_TEXTURE_BUDGET_MB` is the limit to
+set.
+
+## Stutter under Wine
+
+Found on 2026-11-26 and measured on this PC with no title: things that cost
+more under Wine than on Windows, or did not work there.
+
+- **Waits and events went through the wineserver.** Without ntsync or
+  fsync, each one is a round trip to one process for all threads:
+  - setting an event and polling it: 8.2 µs, against 0.38 µs with fsync;
+  - two threads handing an event back and forth: 12 µs, against 4.2 µs;
+  - eight such pairs at once: 194 ms, against 44 ms.
+
+  `scripts/linux/sync.sh` now picks the kind for every script that starts
+  Wine. It uses ntsync if `/dev/ntsync` can be opened; that is the
+  kernel's, loaded with `sudo modprobe ntsync`. Otherwise it uses fsync
+  (`WINEFSYNC=1`). `scripts/linux/check.py` says which.
+- **No pipeline library.** vkd3d-proton refuses an empty library whose blob
+  pointer is not null (`E_INVALIDARG`), and the Windows binding passes an
+  empty slice as a dangling pointer. So there was no library at all, and
+  each run compiled every pipeline again. `empty_library` now passes null.
+  `a_saved_library_gives_back_its_pipelines` checks that a library saved and
+  reopened gives its pipelines back.
+- **Holes in placeholders were never "known".** `watch.rs` tells placeholders
+  from other reservations with `MemoryRegionInformationEx`, which Wine does
+  not have (`STATUS_INVALID_INFO_CLASS`). Its other answers are the same
+  for both kinds. So every asking of a range with holes asked the system
+  once for each hole, under the guards' lock. The runtime now says which
+  reservations it made as placeholders (`title_memory_placeholder`, from
+  `xmem`). On a range of 256 blocks, 192 of them holes:
+  - one thread: 64 µs an asking, now 32 µs;
+  - eight threads at once: 258 ms for 4,000 askings, now 14.5 ms.
+
+Measured and left as they are, being Wine's own costs:
+
+- a first write to a page under `MEM_WRITE_WATCH`: 0.46 µs (a plain write:
+  0.013 µs);
+- a fault on a guarded page and its handler: 2.5 µs;
+- mapping a 64 KiB view into a placeholder: 11 µs, and unmapping it 6 µs.
+
+## What to look at first on a real run
+
+The first title run under Wine is where these would show up:
+
+- Title memory is built from placeholders, `VirtualAlloc2` and `MapViewOfFile3`
+  (`victory-hle/src/modules/xmem.rs`, `victory-gpu/src/watch.rs`,
+  `inplace.rs`). Wine implements them, but less widely tested than on Windows.
+- Write watches (`MEM_WRITE_WATCH`, `GetWriteWatch`) are emulated by Wine with
+  page protection, so they cost more per page than on Windows.
+- Device-removed data (`VICTORY_D3D12_DRED`) is a feature of the Windows
+  runtime. Where vkd3d-proton lacks it, VIctory logs "crash tracing asked for
+  and not there" and goes on.
+- `VKD3D_DEBUG=warn` (the default here) and `WINEDEBUG=+seh` are the first
+  logs to read when the title stops.

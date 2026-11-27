@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  clippy:
+    name: Clippy
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      # The version and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy, diagnostics build
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  test-default:
+    name: Default tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Includes xtask's repository_passes_policy, the asset-policy check.
+      - run: cargo test --workspace --locked
+
+  test-diagnostics:
+    name: Diagnostics tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features --locked -- --test-threads=1
+
+  # docs/linux.md: the platform-level crates natively, and the Windows build
+  # type-checked from Linux (no linking, so no Microsoft libraries).
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - run: sudo apt-get install -y clang llvm
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Check, Windows target
+        env:
+          # blake3's assembly through clang-cl (MSVC's would need ml64.exe).
+          CC_x86_64_pc_windows_msvc: clang-cl
+          AR_x86_64_pc_windows_msvc: llvm-lib
+        run: cargo check --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc
+      - name: Scripts
+        run: for f in scripts/play.sh scripts/linux/*.sh; do bash -n "$f"; done
+
+  check:
+    needs: [clippy, test-default, test-diagnostics, linux]
+    if: always()
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Require all four jobs to pass
+        run: |
+          if ('${{ needs.clippy.result }}' -ne 'success' -or
+              '${{ needs.test-default.result }}' -ne 'success' -or
+              '${{ needs.test-diagnostics.result }}' -ne 'success' -or
+              '${{ needs.linux.result }}' -ne 'success') {
+            exit 1
+          }
