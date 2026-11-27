@@ -915,6 +915,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
+            if let Some(hint) = crate::tdr::removal_hint() {
+                text.push_str(&format!("; {hint}"));
+            }
             log_removal_context();
         }
         match host.log_messages() {

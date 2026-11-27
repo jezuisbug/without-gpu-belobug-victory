@@ -319,7 +319,38 @@ Each of these leaves a line in the log:
 If none of these lines appears, the end came from the Linux side of Wine
 or from outside the process.
 
+### The first run of a scene, and a lost card on an Intel iGPU
+
+The first time a scene is drawn, its pipelines are made while it plays.
+On this Intel iGPU that is about 1,400 at once after the opening screens,
+and the draws whose pipeline is not ready are left out: the picture stays
+black for a while, at about 1 fps. `scripts/play.sh` writes down the
+pipelines the title creates (`VICTORY_PIPELINE_BOOK=1`). After such a run,
+`scripts/play.sh --warm` makes them ahead, each in a process
+of its own, so a driver's compiler that crashes or hangs costs that one
+pipeline. The next run then finds them in the driver's cache.
+
+The kernel's i915 driver resets the card when one piece of work cannot be
+preempted for `preempt_timeout_ms` (7.5 s here). The log then shows
+`VK_ERROR_DEVICE_LOST`, and the kernel's log shows `GPU HANG ... context
+reset`. The run ends with status 5 (0x887A0005). VIctory's log names the
+card's limit when the device is made ("the Linux kernel resets the card
+..."), and the report of a device removal repeats it. Work that is only slow
+on a small iGPU gets more time with, until the next boot:
+
+```bash
+echo 30000 | sudo tee /sys/class/drm/card*/engine/rcs0/preempt_timeout_ms
+```
+
+The iGPU also draws the desktop: while one piece of work runs that long,
+the whole screen stands still. A shader that never ends still loses the
+card, only later.
+
 ### Sound that breaks while loading
+
+A streamed voice that runs out of input for a moment (loading takes every
+core) goes on when the title gives it input again (`VICTORY_XMA_REFILL`, on
+by default; `=0`: such a voice stays silent, as before).
 
 The console decodes XMA in hardware. Here a thread of ours does it, at
 the highest normal priority (`VICTORY_XMA_PRIORITY=0`: normal). Wine

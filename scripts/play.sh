@@ -17,6 +17,9 @@
 #                   nothing on the terminal; watch it with `tail -f FILE`
 #   --tee           with --log: on the terminal too
 #   --dry-run       print what would run, run nothing
+#   --warm          instead of the title (no --exe needed): `victory warm --used`, the host pipelines earlier
+#                   runs drew with made ahead, each in a process of its own (a driver's
+#                   compiler that crashes or hangs costs that pipeline, not the run)
 #
 # Runs with, in this order:
 #   VICTORY_PROTON=<a Proton folder>   that Proton (GE-Proton or Proton Experimental:
@@ -35,7 +38,7 @@ proton_prefix=${VICTORY_PROTON_PREFIX:-$HOME/.local/share/victory/proton}
 tools_wine=${VICTORY_TOOLS:-$HOME/.local/share/victory/tools}/wine/bin/wine
 [[ -x $tools_wine ]] || tools_wine=wine
 wine=${VICTORY_WINE:-$tools_wine}
-exe='' safe=0 rt=0 fsr='' console=series-x build=diag dry=0 log='' tee=0
+exe='' safe=0 rt=0 fsr='' console=series-x build=diag dry=0 log='' tee=0 warm=0
 more=()
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -49,15 +52,16 @@ while [[ $# -gt 0 ]]; do
         --log) log=${2:?--log needs a file}; shift 2 ;;
         --tee) tee=1; shift ;;
         --dry-run) dry=1; shift ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        --warm) warm=1; shift ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
-[[ -n $exe ]] || { echo "usage: $0 --exe <path> [--safe] [--ray-tracing] [--build diag|release] [--set K=V] [--log FILE [--tee]]" >&2; exit 2; }
+[[ -n $exe || $warm == 1 ]] || { echo "usage: $0 --exe <path> [--safe] [--ray-tracing] [--build diag|release] [--set K=V] [--log FILE [--tee]]" >&2; exit 2; }
 [[ $tee == 0 || -n $log ]] || { echo "--tee goes with --log" >&2; exit 2; }
 # Both named from the folder it was started in, before the cd below (a
 # relative --exe was taken from the repository's folder).
-exe=$(realpath -m -- "$exe")
+[[ -z $exe ]] || exe=$(realpath -m -- "$exe")
 [[ -z $log ]] || log=$(realpath -m -- "$log")
 [[ $build == diag || $build == release ]] || { echo "--build is diag or release" >&2; exit 2; }
 fsr=${fsr,,}
@@ -66,7 +70,7 @@ fsr=${fsr,,}
 
 victory="$root/target/x86_64-pc-windows-msvc/$build/victory.exe"
 [[ -f $victory ]] || { echo "No $victory. Build it first: scripts/linux/build.sh $build"; exit 1; }
-[[ -f $exe ]] || { echo "No $exe."; exit 1; }
+[[ $warm == 1 || -f $exe ]] || { echo "No $exe."; exit 1; }
 
 # A Unix path as Windows programs under Wine see it: Wine's Z: drive is /.
 winpath() {
@@ -81,6 +85,8 @@ declare -A settings=(
     [VICTORY_JOIN_COPIES]=1 [VICTORY_INDIRECT_WINDOW]=1 [VICTORY_RELAY_COPY]=1 [VICTORY_CARD_STEPS]=2
     [VICTORY_INDIRECT_BATCH]=2 [VICTORY_MAP_THREADS]=1 [VICTORY_TITLE_PRIORITIES]=0 [VICTORY_CARD_AWAKE]=1
     [VICTORY_SHOW_AFTER]=1 [VICTORY_AMBIENT]=0.8 [VICTORY_D3D12_DRED]=light
+    # The pipelines the title creates, written down for `--warm`.
+    [VICTORY_PIPELINE_BOOK]=1
 )
 if [[ $safe == 1 ]]; then
     settings[VICTORY_UNDER_WIDE]=0; settings[VICTORY_LAND_ECHO]=0
@@ -149,7 +155,11 @@ cd "$root"
 [[ -z ${VICTORY_CONFIG:-} && -f $root/victory.toml ]] && export VICTORY_CONFIG="$(winpath "$root/victory.toml")"
 # The program by its Unix path (Wine and Proton take that); the title's path
 # is read by victory.exe itself, so as Windows names it.
-command=("${run[@]}" "$victory" run "$(winpath "$exe")" --execute --console "$console")
+if [[ $warm == 1 ]]; then
+    command=("${run[@]}" "$victory" warm --used)
+else
+    command=("${run[@]}" "$victory" run "$(winpath "$exe")" --execute --console "$console")
+fi
 # No colour codes in a file (VIctory's log honours NO_COLOR).
 [[ -n $log ]] && export NO_COLOR=1
 settings_now() { env | grep -E '^(VICTORY_|WINE|STEAM_COMPAT|MESA_|VKD3D|DXVK|NO_COLOR)' | sort; }
@@ -169,7 +179,7 @@ stamp() { date '+%F %T %z'; }
 {
     echo "=== $(stamp) run started"
     echo "victory   $victory (built $(date -r "$victory" '+%F %T'))"
-    echo "title     $exe"
+    echo "title     ${exe:-(none: victory warm --used)}"
     echo "with      ${run[*]}${victory_sync_kind:+ (waits: $victory_sync_kind)}"
     settings_now | sed 's/^/setting   /'
 } >> "$log"
