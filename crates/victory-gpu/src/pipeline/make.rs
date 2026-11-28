@@ -194,7 +194,21 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
                 .and_then(|d| std::fs::read_to_string(d.join(name)).ok())
                 .unwrap_or_default()
         };
-        super::known::run_bad_keys(&read("warm-bad.txt"), &read("warm-done.txt"), &super::known::fingerprint())
+        let (bad, fingerprint) = (read("warm-bad.txt"), super::known::fingerprint());
+        let keys = super::known::run_bad_keys(&bad, &read("warm-done.txt"), &fingerprint);
+        if !keys.is_empty() {
+            let ours: std::collections::HashSet<&str> = super::known::bad_keys(&bad, &fingerprint).collect();
+            let others = keys.iter().filter(|k| !ours.contains(k.as_str())).count();
+            tracing::info!(
+                fingerprint,
+                "pipelines left out, the driver's compiler having failed on them (warm-bad.txt; VICTORY_WARM_BAD=0 \
+                 makes them): {}, {} under this translator and driver, {others} under an earlier one that \
+                 `victory warm` (play.sh --warm) has not made again under this one",
+                keys.len(),
+                keys.len() - others
+            );
+        }
+        keys
     });
     f(keys)
 }

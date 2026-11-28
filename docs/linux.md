@@ -589,7 +589,8 @@ v145 and s0 to s104, and runs one 32-thread wave per group, without LDS.
 321 programs are left out this way on this machine, one pipeline each;
 their containers are 2 to 79 KB (median 61 KB).
 
-`VICTORY_REGS_IN_LDS` (off by default; in the translation's key) keeps the
+`VICTORY_REGS_IN_LDS` (off by default; in the translation's key only when
+set) keeps the
 console's registers in group memory, one 32-bit slot per register and
 thread. Each instruction stores what it wrote. A value read more than 8
 instructions after it was written is loaded again. `1` does this for the
@@ -617,6 +618,25 @@ What is left to try: fewer values and blocks in the translation (the
 guards and address arithmetic of each memory access), and a console wave
 of 32 run as two host waves of 16, as a wave of 64 already runs as two of
 32 where the host's waves are 32 (SIMD16 has room for twice the values).
+
+### Run 15: a new translator fingerprint, and a limit not read
+
+Run 15 (2026-11-28 12:55) drew nothing in the world, and the kernel ended
+it at its memory limit 20 s after the world began. Two faults of mine:
+
+- Putting `VICTORY_REGS_IN_LDS` in the translation's key, even unset,
+  changed the translator's fingerprint (`victory warm` prints it). Under a
+  new fingerprint a run leaves out every pipeline an earlier translator's
+  compile failed on, until `victory warm` makes it again: 321 instead of
+  222, 59 of them drawing the world. Switches added later are now in the
+  key only when set; the fingerprint is `9d567fbb2dbbc7e2` again. Each run
+  now logs how many pipelines are left out this way, and why.
+- The run's memory limit was read from `/proc/self/cgroup`. Under Wine
+  that is the wineserver's, in the run's cgroup only when the run started
+  it. In run 15 one was already running, so the run read no limit, did
+  not hold back, and the kernel ended it. It is now read from the run's
+  own process. Checked with a wineserver started outside the scope: "the
+  run's limit 20000 MB".
 
 ### The card kept awake takes an integrated GPU
 

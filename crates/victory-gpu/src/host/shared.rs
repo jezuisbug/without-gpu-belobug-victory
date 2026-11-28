@@ -300,7 +300,15 @@ fn cgroup_limited() -> &'static [(std::path::PathBuf, u64)] {
         if !under_wine() {
             return Vec::new();
         }
-        let Ok(own) = std::fs::read_to_string(r"Z:\proc\self\cgroup") else {
+        // Not /proc/self: under Wine that is the wineserver, which is in the
+        // run's cgroup only when the run started it (run 15 found one
+        // already running, read no limit, and the kernel ended it there).
+        // (The wineserver's as the last resort: right when the run started it.)
+        let Some(own) = crate::usage::own()
+            .and_then(|dir| std::fs::read_to_string(crate::usage::linux(&format!("{dir}/cgroup"))).ok())
+            .or_else(|| std::fs::read_to_string(r"Z:\proc\self\cgroup").ok())
+        else {
+            tracing::warn!("this process's cgroup was not found: the run's memory limit is not known");
             return Vec::new();
         };
         let limited: Vec<(std::path::PathBuf, u64)> = cgroup_dirs(&own)

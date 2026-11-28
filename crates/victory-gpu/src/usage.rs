@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// A path of the Linux side under Wine (`Z:` is its root).
-fn linux(path: &str) -> String {
+pub(crate) fn linux(path: &str) -> String {
     format!("Z:{}", path.replace('/', "\\"))
 }
 
@@ -44,7 +44,7 @@ fn linux(path: &str) -> String {
 /// by a thread name of its own: Wine gives a thread's description to the
 /// Linux thread (`comm`), so the calling thread is named something no
 /// other thread is, looked for among Wine's processes, and named back.
-fn own() -> Option<&'static str> {
+pub(crate) fn own() -> Option<&'static str> {
     static OWN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     OWN.get_or_init(|| {
         if !crate::profile::machine::on_wine() {

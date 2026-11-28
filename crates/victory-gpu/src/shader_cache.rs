@@ -123,7 +123,6 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
-            "VICTORY_REGS_IN_LDS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -131,6 +130,19 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // Switches added later are in the key only when set: unset, the key
+        // stays what it was, and with it the translator's fingerprint (a new
+        // fingerprint leaves out every pipeline an earlier translator's
+        // compile failed on until `victory warm` makes it again: run 15 went
+        // without 59 of the pipelines that draw the world that way).
+        for name in ["VICTORY_REGS_IN_LDS"] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
