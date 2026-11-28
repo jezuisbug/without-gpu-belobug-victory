@@ -136,7 +136,7 @@ fn build() -> [u8; 32] {
         // fingerprint leaves out every pipeline an earlier translator's
         // compile failed on until `victory warm` makes it again: run 15 went
         // without 59 of the pipelines that draw the world that way).
-        for name in ["VICTORY_REGS_IN_LDS"] {
+        for name in ["VICTORY_REGS_IN_LDS", "VICTORY_LOOP_FORM"] {
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(name.as_bytes());
                 bytes.push(b'=');

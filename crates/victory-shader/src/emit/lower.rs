@@ -628,7 +628,7 @@ pub(super) fn limit_exits(p: &Program, st: &Structured) -> LimitExits {
                 };
                 jumps.iter().all(|&q| dominates(b, q)).then_some((b, leaves))
             })
-            .last();
+            .next_back();
         if let Some((b, leaves)) = site {
             out.at.insert(b, (h, leaves));
             out.counted_only.extend(jumps);

@@ -941,7 +941,16 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        if super::loop_form() {
+            self.m.simplify_loops();
+        }
         self.m.unify_returns();
+        // `VICTORY_CFG_DUMP`: the control flow as it is written, for finding
+        // what a DXIL-to-SPIR-V structurizer fails on (to stderr).
+        if std::env::var_os("VICTORY_CFG_DUMP").is_some() {
+            let (stuck, text) = self.m.control_flow();
+            eprintln!("CFG blocks without a way out: {stuck:?}\n{text}");
+        }
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

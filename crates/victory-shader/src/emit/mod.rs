@@ -247,6 +247,13 @@ pub fn builder_bounds() -> bool {
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
+/// `VICTORY_LOOP_FORM=1`: loops as LLVM's LoopSimplify leaves them (one
+/// back edge each, a latch of one loop), see `Module::simplify_loops`.
+pub fn loop_form() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_FORM").is_some_and(|v| v == "1"))
+}
+
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))

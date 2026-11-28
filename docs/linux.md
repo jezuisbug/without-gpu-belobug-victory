@@ -638,6 +638,60 @@ it at its memory limit 20 s after the world began. Two faults of mine:
   own process. Checked with a wineserver started outside the scope: "the
   run's limit 20000 MB".
 
+### Compute programs vkd3d-proton's DXIL converter crashes on
+
+Ten compute pipelines under the current translator do not reach the
+driver at all. vkd3d-proton 3.1's DXIL-to-SPIR-V converter (dxil-spirv)
+crashes while giving their control flow its structure. One of them,
+compute `e35b7de6a9d2bfd4`, dropped 76 dispatches a frame in run 14, the
+largest loss in that run after the Mesa compile hangs above.
+
+How the cause was placed:
+
+- The crash is in `d3d12core.dll` + 0x1AFF55, below the pipeline's
+  creation. The disassembly matches `CFGNode::find_common_post_dominator`
+  in dxil-spirv's source at vkd3d-proton 3.1's commit (8b48f0e0): it reads
+  through a null `immediate_post_dominator`, the field at 0x118. The other
+  crashes are its stack-overflow form (`0xc00000fd`, exit code 253) or
+  another null pointer in the same structurizer.
+- Our DXIL is valid. DXC's validator (`dxv.exe`) accepts it, and every
+  block reaches the return (`VICTORY_CFG_DUMP=1` prints the graph as
+  written).
+- What the ten have in common are loop shapes DXC never writes, since
+  LLVM's LoopSimplify leaves DXC's loops with one latch each:
+  - one block that is the latch of two nested loops;
+  - a header with two or more back edges;
+  - loops whose exits go to two or three places, some from an inner loop
+    straight past the outer one into code that is not the return.
+
+`VICTORY_LOOP_FORM=1` (off by default; in the translation's key only when
+set) gives the loops that form (`Module::simplify_loops`):
+
+- a latch of two loops reaches the outer header through a block of its
+  own;
+- a header's several back edges go through one latch;
+- exits that lead to one block share one exit block.
+
+Measured, one pipeline at a time in a scratch cache:
+
+| | without | with |
+|---|---|---|
+| the ten pipelines made | 0 | 5 |
+| 150 pipelines made before | 150 | 150 (11 of 274 programs changed) |
+| the 76-a-frame pipeline | crashes | crashes |
+
+The DXIL of the ones it changes passes DXC's validator. The five it
+mends were not used in run 14 except one (3 dispatches a frame). The
+76-a-frame program has none of the first two shapes. Its loop exits by
+two breaks and by its latch to the end, and that still crashes with the
+exits shared. Finding what dxil-spirv fails on there needs dxil-spirv's
+own assertions: a local build of it, run on the dumped DXIL
+(`VKD3D_SHADER_DUMP_PATH`).
+
+Turning the switch on changes the translator's fingerprint, so that run
+needs `play.sh --warm` first (see run 15 above). It stays off until a run
+with it is measured.
+
 ### The card kept awake takes an integrated GPU
 
 `VICTORY_CARD_AWAKE=1`, which play.sh set for every card, keeps one group
