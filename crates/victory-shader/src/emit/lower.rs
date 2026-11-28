@@ -15,7 +15,7 @@ use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
@@ -43,6 +43,129 @@ enum Eval {
         i: Option<V>,
         j: Option<V>,
     },
+}
+
+/// `VICTORY_REGS_IN_LDS=1`: a compute program of 32-lane console waves
+/// keeps the console's VGPRs in group memory, a slot of 32 bits for each
+/// register and thread, instead of in values the host's compiler must give
+/// registers. A value a block reads that another block wrote (or a join
+/// brings) is loaded from its register's slot where it is read; each block
+/// stores the registers it wrote when it ends. Values a block makes and
+/// reads itself stay values.
+///
+/// Each instruction stores the registers it wrote at once; a value read
+/// more than [`NEAR`] instructions after its own block wrote it is loaded
+/// again, each read its own load (inside a whole-wave section, values its
+/// block wrote stay values, and the section's writes are stored after it).
+///
+/// For hosts whose compiler does not finish a program that needs more
+/// registers than it has: Mesa's compiler for Intel GPUs gives a value of a
+/// 32-lane wave 4 of its 128 registers, and spilled for over 400 s on a
+/// program of 146 console VGPRs (65,258 values in 6,116 blocks) without an
+/// end (`docs/linux.md`). In group memory the program needs few registers
+/// at any point; each register read across blocks is a group-memory read.
+/// Only where the slots fit in the 32 KiB a group may have, beside the
+/// program's own LDS, and not for a console wave in two host waves.
+/// A value known when translating stays a constant.
+///
+/// `2`: the SGPRs s0 to s105 too (not VCC, M0, EXEC, SCC, lane masks or
+/// the translation's own scalars), a slot for each thread as well, where
+/// both fit; else the VGPRs alone.
+fn regs_in_lds() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_REGS_IN_LDS").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// See [`regs_in_lds`]: how many instructions after its writer a value of
+/// the same block is read as a value.
+const NEAR: usize = 8;
+
+/// The LDS a compute group may have (D3D12: 32 KiB).
+const GROUP_LDS_BYTES: u32 = 32 * 1024;
+
+/// See [`regs_in_lds`].
+struct RegsLds {
+    /// The first LDS dword of the slots, and the threads of a group (the
+    /// distance between one register's slot and the next's).
+    base: u32,
+    group: u32,
+    /// The slot of the register whose content each value is: VGPR n's is
+    /// n, SGPR n's the VGPR count plus n.
+    reg: HashMap<Value, u32>,
+    /// This thread's index in its group, made in the entry block.
+    tid: Option<V>,
+    /// The instruction of its block that wrote each value.
+    at: HashMap<Value, usize>,
+    /// The instruction being lowered, and whether a whole-wave section's.
+    inst: usize,
+    in_section: bool,
+}
+
+/// The slot ([`RegsLds::reg`]) of each value written or joined in `p`, of
+/// VGPRs and, with `scalars`, of SGPRs below VCC that never hold a lane
+/// mask (`is_mask`: a mask is not data a slot can hold, and a join of one
+/// with a number reads the mask as its number where it is joined).
+fn reg_slots(p: &Program, scalars: bool, is_mask: impl Fn(Value) -> bool) -> HashMap<Value, u32> {
+    let mut masks = HashSet::new();
+    for block in &p.blocks {
+        for phi in &block.phis {
+            if let Reg::S(n) = phi.reg
+                && (is_mask(phi.value) || phi.args.iter().any(|&a| is_mask(a)))
+            {
+                masks.insert(n);
+            }
+        }
+        for inst in &block.insts {
+            for &(reg, value) in &inst.writes {
+                if let Reg::S(n) = reg
+                    && is_mask(value)
+                {
+                    masks.insert(n);
+                }
+            }
+        }
+    }
+    let slot = |reg: Reg| match reg {
+        Reg::V(n) => Some(u32::from(n)),
+        Reg::S(n) if scalars && n < VCC && !masks.contains(&n) => Some(u32::from(p.vgprs) + u32::from(n)),
+        _ => None,
+    };
+    let mut out = HashMap::new();
+    for block in &p.blocks {
+        for phi in &block.phis {
+            if let Some(n) = slot(phi.reg) {
+                out.insert(phi.value, n);
+            }
+        }
+        for inst in &block.insts {
+            for &(reg, value) in &inst.writes {
+                if let Some(n) = slot(reg) {
+                    out.insert(value, n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The SGPRs below VCC `p` writes or joins: one past the highest.
+fn sgpr_slots(p: &Program) -> u32 {
+    let mut top = 0;
+    for block in &p.blocks {
+        let regs = block.phis.iter().map(|phi| phi.reg).chain(block.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.0)));
+        for reg in regs {
+            if let Reg::S(n) = reg
+                && n < VCC
+            {
+                top = top.max(u32::from(n) + 1);
+            }
+        }
+    }
+    top
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -395,6 +518,8 @@ struct Lower<'a> {
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
+    /// The console's VGPRs kept in group memory ([`regs_in_lds`]).
+    regs_lds: Option<RegsLds>,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -2073,6 +2198,9 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // the console's registers in group memory (`regs_in_lds`): first slot dword, group
+        // threads, whether the SGPRs too
+        let mut regs_lds: Option<(u32, u32, bool)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -2203,6 +2331,18 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            }
+            let fits = |regs: u32| regs > 0 && (s.lds_dwords + regs * group) * 4 <= GROUP_LDS_BYTES;
+            let vgprs = u32::from(p.vgprs);
+            let all = vgprs + sgpr_slots(p);
+            let mode = regs_in_lds();
+            if mode != 0 && halves.is_none() && exchange.is_none() && !x.native.wave64 {
+                let scalars = mode == 2 && fits(all);
+                let regs = if scalars { all } else { vgprs };
+                if fits(regs) {
+                    regs_lds = Some((s.lds_dwords, group, scalars));
+                    s.lds_dwords += regs * group;
+                }
             }
         }
         // The title's barriers a thread of the group may never reach, which
@@ -2401,6 +2541,19 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
+            regs_lds: regs_lds.map(|(base, group, scalars)| RegsLds {
+                base,
+                group,
+                reg: reg_slots(p, scalars, |v| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v)),
+                tid: None,
+                at: p
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.insts.iter().enumerate().flat_map(|(i, inst)| inst.writes.iter().map(move |w| (w.1, i))))
+                    .collect(),
+                inst: 0,
+                in_section: false,
+            }),
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
@@ -3114,13 +3267,26 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                let section = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end);
+                if let Some(r) = &mut self.regs_lds {
+                    (r.inst, r.in_section) = (i, section.is_some());
+                }
                 self.inst(b, i)?;
-                if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                if let Some(end) = section {
                     for j in i + 1..end {
+                        if let Some(r) = &mut self.regs_lds {
+                            r.inst = j;
+                        }
                         self.section_inst(b, j, i);
+                    }
+                    if self.regs_lds.is_some() {
+                        self.store_regs(b, i..end);
                     }
                     i = end;
                     continue;
+                }
+                if self.regs_lds.is_some() {
+                    self.store_regs(b, i..i + 1);
                 }
                 i += 1;
             }
@@ -3416,6 +3582,9 @@ impl<'a> Lower<'a> {
             self.read_phis.insert(v);
         }
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
+        if !is_mask && let Some(x) = self.reg_load(v)? {
+            return Ok(Val::I32(x));
+        }
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
                 return self.mask_dword(v).map(Val::I32);
@@ -3434,6 +3603,71 @@ impl<'a> Lower<'a> {
             return Ok(self.vals[&v]);
         }
         Err("a value defined after its use")
+    }
+
+    /// This thread's slot `n` in group memory ([`regs_in_lds`]).
+    fn reg_slot(&mut self, n: u32) -> V {
+        let Some(r) = &self.regs_lds else { unreachable!("regs_lds") };
+        let (base, group, tid) = (r.base, r.group, r.tid);
+        let tid = match tid {
+            Some(t) => t,
+            None => {
+                let (e, i32t) = (self.s.entry, self.s.t.i32);
+                let t = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                if let Some(r) = &mut self.regs_lds {
+                    r.tid = Some(t);
+                }
+                t
+            }
+        };
+        let c = self.cur;
+        let first = self.s.m.i32(base + n * group);
+        let index = self.s.m.bin(c, Bin::Add, first, tid);
+        let lds = self.s.lds();
+        self.s.m.element(c, lds, index)
+    }
+
+    /// `v` loaded from its register's slot ([`regs_in_lds`]): a VGPR value
+    /// another block wrote or a join brings. `None`: read as a value.
+    fn reg_load(&mut self, v: Value) -> Result<Option<V>, Why> {
+        let Some(r) = &self.regs_lds else { return Ok(None) };
+        let Some(&n) = r.reg.get(&v) else { return Ok(None) };
+        // (Entry values, which no block writes, stay values.)
+        let Some(&at) = self.def_block.get(&v) else { return Ok(None) };
+        if at == self.cur_ir
+            && !self.phi_at.contains_key(&v)
+            && (r.in_section || r.at.get(&v).is_some_and(|&w| r.inst.saturating_sub(w) <= NEAR))
+        {
+            return Ok(None);
+        }
+        match self.vals.get(&v) {
+            Some(&Val::Missing(w)) => return Err(w),
+            // (A value known when translating stays a constant.)
+            Some(&Val::I32(x)) if self.s.m.int_value(x).is_none() => {}
+            _ => return Ok(None),
+        }
+        let slot = self.reg_slot(n);
+        Ok(Some(self.s.m.load(self.cur, slot)))
+    }
+
+    /// Stores the registers instructions `insts` of block `b` wrote in their
+    /// slots ([`regs_in_lds`]).
+    fn store_regs(&mut self, b: usize, insts: std::ops::Range<usize>) {
+        let p = self.x.p;
+        let mut last = BTreeMap::new();
+        for inst in &p.blocks[b].insts[insts] {
+            for &(_, value) in &inst.writes {
+                if let Some(&n) = self.regs_lds.as_ref().and_then(|r| r.reg.get(&value)) {
+                    last.insert(n, value);
+                }
+            }
+        }
+        for (n, v) in last {
+            // (A constant too: a join may bring it beside other values.)
+            let Some(Val::I32(x)) = self.vals.get(&v).copied() else { continue };
+            let slot = self.reg_slot(n);
+            self.s.m.store(self.cur, slot, x);
+        }
     }
 
     /// Loads `v` if it is a barycentric input VGPR not loaded yet (see

@@ -561,6 +561,63 @@ process at `render 99%` (2026-11-28). GNOME's Resources 1.10 showed 0 % in
 run 14's menus while the line said 9 to 58 %; why it leaves the Wine
 process out is not known.
 
+### Compute programs Mesa's Intel compiler does not finish
+
+Run 14 (2026-11-28 09:02) reached the world and ran 70 s without a hang,
+but 222 compute pipelines were left out (`warm-bad.txt`), 210 of them
+because the driver's compiler did not finish in 180 s. One of them, made
+alone (`victory warm --these <key>`, which now takes a pipeline's key):
+
+- dxil-spirv turned its DXIL (343 KB) into SPIR-V (1.1 MB) in 0.1 s
+  (`VKD3D_SHADER_DUMP_PATH` wrote both).
+- Mesa's compiler then stood in its register allocator. Stacks under gdb,
+  with Mesa's debug symbols (`mesa-vulkan-drivers-dbgsym` from
+  ddebs.ubuntu.com; debuginfod.ubuntu.com cut the download at about 4 MB):
+  `brw_reg_alloc::assign_regs` → `spill_reg` / `ra_allocate`, spilling
+  366 values by 40 s and 2,930 by 80 s, rebuilding the interference graph
+  after each round.
+- The program runs in 32 lanes (`api_subgroup_size` 32: it depends on the
+  console's lanes, so the translation gives it `WaveSize(32)` even without
+  the `Shader::finish` rule), a group of 32×1×1, 65,258 virtual registers
+  in 6,116 blocks. In SIMD32 a 32-bit value takes 4 of Xe-LP's 128
+  registers: about 30 live values a lane.
+- Mesa's `shader_spilling_rate` (a driconf option, also read from the
+  environment) at 1, the fastest, still did not finish in 400 s.
+
+The console program behind it has about 18,000 instructions, uses v0 to
+v145 and s0 to s104, and runs one 32-thread wave per group, without LDS.
+321 programs are left out this way on this machine, one pipeline each;
+their containers are 2 to 79 KB (median 61 KB).
+
+`VICTORY_REGS_IN_LDS` (off by default; in the translation's key) keeps the
+console's registers in group memory, one 32-bit slot per register and
+thread. Each instruction stores what it wrote. A value read more than 8
+instructions after it was written is loaded again. `1` does this for the
+VGPRs, `2` also for s0 to s105 that never hold a lane mask, where they fit
+in 32 KiB. The translator's tests pass with it on (321 under Wine,
+including those that run compute programs on the GPU and check the
+results). Measured on the program above, under gdb:
+
+| | values in the program | spilled at 60 s | at 120 s |
+|---|---|---|---|
+| off | 65,258 | 367 | 2,930 (at 80 s) |
+| `1` | 77,966 | 54 | 1,744 |
+| `2` | 82,249 | 1 | 733 |
+| `2`, store at each write | 88,519 | 0 | 0, still in its first allocation that may spill |
+
+None finished in 400 s. Mesa's final NIR (`INTEL_DEBUG=cs`) shows why: a
+SIMD32 program on Xe-LP has room for about 32 live 32-bit values, so
+some spilling is certain (one sampling with its 64-bit addresses comes
+near that). Each round of Mesa's allocator over a program of 80,000
+values and 7,000 blocks takes minutes. The blocks come from the
+translation's guarded memory accesses: about 1,800 joins of "the loaded
+value, or 0", each access 2 or 3 blocks with its bounds tests.
+
+What is left to try: fewer values and blocks in the translation (the
+guards and address arithmetic of each memory access), and a console wave
+of 32 run as two host waves of 16, as a wave of 64 already runs as two of
+32 where the host's waves are 32 (SIMD16 has room for twice the values).
+
 ### The card kept awake takes an integrated GPU
 
 `VICTORY_CARD_AWAKE=1`, which play.sh set for every card, keeps one group

@@ -272,7 +272,19 @@ fn child(mut process: Child, cap_mb: u64, mut each: impl FnMut(usize, f64, bool)
 
 /// What such a process does.
 fn make(dir: &Path, these: &str) -> Result<()> {
-    let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+    // Numbers in the list of known pipelines, or their keys (32 hex digits).
+    let mut listed = None;
+    let these: Vec<usize> = these
+        .split(',')
+        .map(|n| match n.parse() {
+            Ok(n) => Ok(n),
+            Err(_) => listed
+                .get_or_insert_with(|| known::keys(dir))
+                .iter()
+                .position(|k| k == n)
+                .with_context(|| format!("--these: no known pipeline {n}")),
+        })
+        .collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     // As a run makes them: on a stack of a worker's size, and an overflow

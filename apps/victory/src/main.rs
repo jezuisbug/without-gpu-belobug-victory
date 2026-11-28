@@ -137,7 +137,8 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
-        /// (What the processes it starts are given.)
+        /// (What the processes it starts are given: numbers in the list of
+        /// known pipelines, or their keys, `,` between.)
         #[arg(long, hide = true)]
         these: Option<String>,
     },
