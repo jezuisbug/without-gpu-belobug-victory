@@ -263,6 +263,25 @@ pub fn bad_line(key: &str, fingerprint: &str, why: &str) -> String {
     format!("{key} {fingerprint} {why}")
 }
 
+/// The line `card-hung.txt` keeps for a pipeline the card hung in: its
+/// shaders (`make::hashes`, `+` between) and why.
+pub fn hung_line(shaders: &str, why: &str) -> String {
+    format!("{shaders} {why}")
+}
+
+/// The shaders `card-hung.txt` (its `text`) names, a line each (`#` begins a
+/// comment). Not by fingerprint, unlike `warm-bad.txt`: a hang named there
+/// came from what the title's data made the program do on this card
+/// (the loop of run 12 ran on a count it read), which a new translator
+/// rarely changes; `VICTORY_CARD_HUNG=0` makes them all again.
+pub fn hung_shaders(text: &str) -> HashSet<String> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The keys `victory warm` leaves out: those `warm-bad.txt` (its `text`)
 /// names under `fingerprint`. A line of another translator or driver, or of
 /// none (lines had none before translator version 3), names a pipeline warm
@@ -585,6 +604,20 @@ mod tests {
         let mut out: Vec<_> = run_bad_keys(&text, "f1 k0\nf2 k2\n", "f1").into_iter().collect();
         out.sort();
         assert_eq!(out, ["k1", "k2"]);
+    }
+
+    #[test]
+    fn the_card_hung_list_names_shaders() {
+        let text = [
+            "# a comment",
+            &hung_line("a1bf269d5b19f025", "the card stood in a dispatch of it 7 s"),
+            &hung_line("5d627391703fcb4c+4a399c417a239bc8", "a draw"),
+            "",
+        ]
+        .join("\n");
+        let mut out: Vec<_> = hung_shaders(&text).into_iter().collect();
+        out.sort();
+        assert_eq!(out, ["5d627391703fcb4c+4a399c417a239bc8", "a1bf269d5b19f025"]);
     }
 
     /// The test that runs out of stack, in a process of its own (see below).

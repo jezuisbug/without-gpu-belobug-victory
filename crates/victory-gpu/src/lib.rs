@@ -55,6 +55,10 @@ mod book;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+pub mod profile;
+#[cfg(windows)]
+pub mod usage;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

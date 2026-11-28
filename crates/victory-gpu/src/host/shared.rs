@@ -80,8 +80,16 @@ fn detect(device: &ID3D12Device, adapter: Option<&IDXGIAdapter3>) -> (bool, &'st
     let Some(desc) = adapter.and_then(|a| unsafe { a.GetDesc1() }.ok()) else {
         return (false, "no adapter to ask about");
     };
+    // The machine profile's answer (`crate::profile`), which the run's
+    // console was chosen by, where it is of this device's adapter.
+    let machine = crate::profile::detect();
+    if machine.adapter.as_ref().is_some_and(|a| (a.vendor, a.device) == (desc.VendorId, desc.DeviceId))
+        && let Some((integrated, how)) = machine.integrated()
+    {
+        return (integrated, how);
+    }
     match vulkan_integrated(desc.VendorId, desc.DeviceId) {
-        Some(integrated) => (integrated, "Vulkan's device type"),
+        Some(integrated) => (integrated, "Vulkan's device type (not the machine profile's adapter)"),
         None => (false, "Vulkan not asked"),
     }
 }
@@ -102,7 +110,7 @@ pub(crate) fn under_wine() -> bool {
 /// Whether Vulkan's device of `vendor` and `device` is an integrated GPU
 /// (if no device has those numbers, as Wine's own `dxgi.dll` gives, the
 /// one GPU there is). `None` if Vulkan cannot be asked.
-fn vulkan_integrated(vendor: u32, device: u32) -> Option<bool> {
+pub(crate) fn vulkan_integrated(vendor: u32, device: u32) -> Option<bool> {
     use std::ffi::{c_char, c_void};
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
     #[repr(C)]
@@ -239,8 +247,121 @@ pub(crate) fn free_ram() -> Option<u64> {
     Some(free)
 }
 
+/// What the memory limit of the run's own cgroup leaves it, in bytes, asked
+/// at most every quarter of a second; `None` with no limit (not Linux under
+/// Wine, or no folder of the process's cgroup and those above it has one).
+///
+/// `scripts/play.sh` runs the title in a scope of its own with a limit
+/// (`--ram-limit`), so that a run that outgrows the RAM ends alone: in run 10
+/// of 2026-11-28 the PC ran out of memory and systemd-oomd ended the whole
+/// desktop session (gnome-shell), which looked like a restart. On an
+/// integrated GPU the card's memory is in that count too (the driver's
+/// buffers are shmem pages charged to the process that fills them). The
+/// PC's free memory ([`super::available_physical_ram`]) is taken as no more
+/// than this, so the rules that let go of memory and stop making more as it
+/// runs out ([`used_of_ram`], the sweeps' idle times) do so before the
+/// limit. That matters: a fault in the card's memory at the limit does not
+/// end the process, it is retried for ever (a probe on the i915 driver
+/// filled 610 MB of a 600 MB limit through a mapping and stood there, with
+/// 5.3 million refusals in two minutes and no kill).
+pub(crate) fn cgroup_room() -> Option<u64> {
+    static ROOM: AtomicU64 = AtomicU64::new(0);
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let dirs = cgroup_limited();
+    if dirs.is_empty() {
+        return None;
+    }
+    let now = super::now_ms() + 1;
+    let at = AT.load(Ordering::Relaxed);
+    if at != 0 && now.saturating_sub(at) < 250 {
+        return Some(ROOM.load(Ordering::Relaxed));
+    }
+    let read = |dir: &std::path::Path, name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let room = dirs
+        .iter()
+        .filter_map(|(dir, _)| cgroup_room_of(&read(dir, "memory.max")?, &read(dir, "memory.current")?, &read(dir, "memory.stat")?))
+        .min()?;
+    ROOM.store(room, Ordering::Relaxed);
+    AT.store(now, Ordering::Relaxed);
+    Some(room)
+}
+
+/// The smallest of the limits [`cgroup_room`] goes by, in bytes.
+pub(crate) fn cgroup_limit() -> Option<u64> {
+    cgroup_limited().iter().map(|(_, max)| *max).min()
+}
+
+/// The folders, through Wine's Z: drive, of the process's cgroup and those
+/// above it that have a memory limit, and their limits as they were at the
+/// start, read once (and said).
+fn cgroup_limited() -> &'static [(std::path::PathBuf, u64)] {
+    static DIRS: OnceLock<Vec<(std::path::PathBuf, u64)>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        if !under_wine() {
+            return Vec::new();
+        }
+        let Ok(own) = std::fs::read_to_string(r"Z:\proc\self\cgroup") else {
+            return Vec::new();
+        };
+        let limited: Vec<(std::path::PathBuf, u64)> = cgroup_dirs(&own)
+            .into_iter()
+            .filter_map(|dir| {
+                let max = std::fs::read_to_string(dir.join("memory.max")).ok()?.trim().parse::<u64>().ok()?;
+                Some((dir, max))
+            })
+            .collect();
+        for (dir, max) in &limited {
+            tracing::info!(
+                "the run's memory has a limit: {} MB (memory.max of {}); the PC's free memory counts as no more than what it leaves",
+                max >> 20,
+                dir.display()
+            );
+        }
+        limited
+    })
+}
+
+/// The cgroup folders of a process whose `/proc/<pid>/cgroup` is `own` (the
+/// version 2 line, `0::/a/b`), its own first and then those above it up to
+/// the top's child, as Wine's Z: drive names them. A folder whose name has a
+/// backslash (systemd's `\x2d` escapes) cannot be named through Z:, so only
+/// those above it are.
+pub(crate) fn cgroup_dirs(own: &str) -> Vec<std::path::PathBuf> {
+    let Some(path) = own.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return Vec::new();
+    };
+    let parts: Vec<&str> = path.trim().split('/').filter(|p| !p.is_empty()).collect();
+    let usable = parts.iter().position(|p| p.contains('\\')).unwrap_or(parts.len());
+    (1..=usable)
+        .rev()
+        .map(|n| {
+            let mut dir = std::path::PathBuf::from(r"Z:\sys\fs\cgroup");
+            dir.extend(&parts[..n]);
+            dir
+        })
+        .collect()
+}
+
+/// What a cgroup's limit leaves, from its `memory.max`, `memory.current`
+/// and `memory.stat`: what is under the limit and not in use, and the page
+/// cache in use that the kernel takes back first (its file pages but the
+/// shmem ones, which hold the card's memory here and cannot be let go
+/// without swap). `None` for no limit (`max`).
+pub(crate) fn cgroup_room_of(max: &str, current: &str, stat: &str) -> Option<u64> {
+    let max = max.trim().parse::<u64>().ok()?;
+    let current = current.trim().parse::<u64>().ok()?;
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let cache = field("file").saturating_sub(field("shmem")).min(current);
+    Some(max.saturating_sub(current) + cache)
+}
+
 /// The free memory the card's use leaves the PC ([`used_of_ram`]): an
-/// eighth of the PC's memory, at least 2 GiB (`VICTORY_RAM_RESERVE_MB`).
+/// eighth of the PC's memory, or of the run's memory limit if that is less
+/// ([`cgroup_limit`]), at least 2 GiB (`VICTORY_RAM_RESERVE_MB`).
 pub(crate) fn reserve() -> u64 {
     static RESERVE: OnceLock<u64> = OnceLock::new();
     *RESERVE.get_or_init(|| {
@@ -260,6 +381,7 @@ pub(crate) fn reserve() -> u64 {
         } else {
             0
         };
+        let total = cgroup_limit().map_or(total, |limit| total.min(limit));
         (total / 8).max(2 << 30)
     })
 }
@@ -267,6 +389,55 @@ pub(crate) fn reserve() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::used_of_ram;
+
+    #[test]
+    fn a_cgroup_s_folders_are_named_from_its_own_up() {
+        let own = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/victory-run-7.scope\n";
+        let dirs: Vec<String> = super::cgroup_dirs(own).iter().map(|d| d.display().to_string()).collect();
+        assert_eq!(dirs.len(), 5);
+        assert_eq!(
+            dirs[0],
+            r"Z:\sys\fs\cgroup\user.slice\user-1000.slice\user@1000.service\app.slice\victory-run-7.scope"
+        );
+        assert_eq!(dirs[4], r"Z:\sys\fs\cgroup\user.slice");
+        // systemd's escapes cannot be named through Z:: the folders above.
+        let escaped = r"0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-google\x2dchrome-9.scope";
+        assert_eq!(super::cgroup_dirs(escaped).len(), 4);
+        // Version 1 lines only, or nothing: none.
+        assert!(super::cgroup_dirs("12:memory:/user.slice\n").is_empty());
+        assert!(super::cgroup_dirs("").is_empty());
+    }
+
+    #[test]
+    fn a_cgroup_s_room_counts_the_page_cache_but_not_shmem() {
+        let mib = 1u64 << 20;
+        let stat = format!("anon {}\nfile {}\nfile_mapped 1\nshmem {}\n", 100 * mib, 700 * mib, 600 * mib);
+        // 1000 MiB limit, 900 in use of which 100 are cache it can take back.
+        let room = super::cgroup_room_of(&format!("{}\n", 1000 * mib), &format!("{}\n", 900 * mib), &stat);
+        assert_eq!(room, Some(200 * mib));
+        // No limit.
+        assert_eq!(super::cgroup_room_of("max\n", "5", &stat), None);
+        // Over the limit (it was lowered): only the cache.
+        assert_eq!(super::cgroup_room_of("100", "200", "file 50\nshmem 0\n"), Some(50));
+    }
+
+    /// Under Wine in a scope with a limit (`systemd-run --user --scope -p
+    /// MemoryMax=...`, the limit in MiB in `VICTORY_TEST_CGROUP_LIMIT_MB`),
+    /// the limit is read through Z: and the free memory goes by it.
+    #[test]
+    fn under_wine_the_run_s_memory_limit_is_read() {
+        let Some(mb) = std::env::var("VICTORY_TEST_CGROUP_LIMIT_MB").ok().and_then(|v| v.parse::<u64>().ok()) else {
+            return;
+        };
+        assert!(super::under_wine());
+        assert_eq!(super::cgroup_limit(), Some(mb << 20));
+        let room = super::cgroup_room().expect("the room under the limit");
+        assert!(room <= mb << 20);
+        // (The room is asked again after a quarter of a second: some slack.)
+        let free = super::super::available_physical_ram().unwrap();
+        assert!(free <= room + (64 << 20), "free {free} room {room}");
+        eprintln!("limit {mb} MiB, room {} MiB, reserve {} MiB", room >> 20, super::reserve() >> 20);
+    }
 
     #[test]
     fn what_is_in_use_follows_the_free_memory() {

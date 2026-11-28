@@ -5,6 +5,8 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -151,13 +153,30 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        /// The console model the title sees (device type, memory). `auto`
+        /// picks by the host GPU: Series S on an integrated GPU or a card
+        /// with under 10 GiB, Series X otherwise (victory-gpu `profile`).
+        #[arg(long, value_enum, default_value_t = Console::Auto)]
         console: Console,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
+    },
+    /// What this machine is and what a run takes from it: the adapter, what
+    /// Direct3D 12 and Vulkan say it can do, Wine, the processor and the
+    /// memory, with each choice and its reason. Written to
+    /// machine-profile.json in the cache folder.
+    #[cfg(windows)]
+    Profile {
+        /// Print the JSON instead of the summary.
+        #[arg(long)]
+        json: bool,
+        /// Also put the GPU to work through Direct3D 12 for two seconds
+        /// and say what the kernel counted of it for this process (under
+        /// Wine: that Wine's work reaches the card).
+        #[arg(long)]
+        gpu_check: bool,
     },
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
@@ -175,6 +194,7 @@ enum Unimplemented {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Console {
+    Auto,
     SeriesX,
     SeriesS,
 }
@@ -240,6 +260,8 @@ fn main() -> Result<()> {
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
+        #[cfg(windows)]
+        Command::Profile { json, gpu_check } => profile::run(json, gpu_check),
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),

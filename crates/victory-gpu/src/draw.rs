@@ -348,13 +348,40 @@ fn batches() -> u8 {
 
 /// The buffers of emulated mesh programs (`victory_shader::emit::mesh_emu`):
 /// the arguments of the draw after an indirect dispatch, and the vertex and
-/// primitive records, `bytes` each.
+/// primitive records, of the bytes given.
+#[derive(Clone)]
 struct MeshRecords {
     draws: ID3D12Resource,
     vertices: ID3D12Resource,
     primitives: ID3D12Resource,
-    bytes: u64,
+    vertex_bytes: u64,
+    primitive_bytes: u64,
 }
+
+impl MeshRecords {
+    fn buffers(&self) -> [ID3D12Resource; 3] {
+        [self.draws.clone(), self.vertices.clone(), self.primitives.clone()]
+    }
+}
+
+/// The one set of [`MeshRecords`] the emulated mesh draws of every list use,
+/// grown to the largest asked for so far.
+///
+/// They were each list's own, made again after each reset of it: in run 10
+/// of 2026-11-28 (an Intel iGPU, whose memory is the PC's) the first world
+/// frames made 662 buffers of 6.7 GB in 14 s, and the PC ran out of memory
+/// (the desktop was killed by systemd-oomd, not the run). A program of 128
+/// vertices of 64 dwords takes 32 KiB a group, so one dispatch of 2,000
+/// groups takes the 64 MiB a buffer may hold ([`mesh_piece`]); the primitive
+/// records, 2 KiB a group, were made as large as the vertex ones.
+///
+/// One set for all is safe as the title's lists all run on the host's one
+/// queue: each use moves the buffers from the common state to the write
+/// state and back with barriers, which in Vulkan order it after everything
+/// earlier on the queue, in this list or in another. A list holds the
+/// buffers it named until it has run (`HostList::keep`), so the set may grow
+/// meanwhile.
+static MESH_RECORDS: std::sync::Mutex<Option<MeshRecords>> = std::sync::Mutex::new(None);
 
 /// What an emulated mesh draw binds ([`State::mesh_binding`]): the buffers
 /// (draw arguments, vertices, primitives), their addresses, the compute
@@ -462,8 +489,9 @@ pub(crate) struct State {
     /// ([`Self::dispatch_mesh_emulated`]): the title's roots it reads are the
     /// graphics ones.
     title_graphics: bool,
-    /// The buffers emulated mesh programs write their records to, this
-    /// list's ([`Self::dispatch_mesh_emulated`]).
+    /// The buffers emulated mesh programs write their records to, as
+    /// [`MESH_RECORDS`] was when this list last looked
+    /// ([`Self::dispatch_mesh_emulated`]).
     mesh_records: Option<MeshRecords>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
@@ -3081,6 +3109,9 @@ impl State {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
+        if !compute && crate::host::brief_notes() {
+            return text;
+        }
         // What it draws into (a dispatch writes through its views below).
         if !compute {
             let described = |t: usize| {
@@ -3376,10 +3407,9 @@ impl State {
     /// compute program that writes the groups' vertices and primitives to
     /// buffers of ours, then a plain draw of `max_primitives * 3` vertices
     /// for each group, a triangle list, draws them; in pieces of as many
-    /// groups as the buffers hold. False if it must be dropped.
-    /// shortcut: the buffers are this list's, used by each of its mesh
-    /// draws in turn with barriers between; two runs of the same list that
-    /// overlap on the GPU would share them.
+    /// groups as the buffers hold. False if it must be dropped. The buffers
+    /// are every list's ([`MESH_RECORDS`]), used by each mesh draw in turn
+    /// with barriers between.
     fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &HostPipeline, e: &EmulatedMeshPipeline, x: u32) -> bool {
         if x == 0 {
             return true;
@@ -3544,8 +3574,7 @@ impl State {
             SLOT_MESH_DRAW, SLOT_MESH_PRIMITIVES, SLOT_MESH_VERTICES, USER_MESH_GROUP_BASE, USER_MESH_GROUP_LIMIT,
         };
         let layout = e.layout;
-        let bytes = layout.vertex_bytes(groups + 1).max(layout.primitive_bytes(groups + 1));
-        let Some(buffers) = self.mesh_records(bytes) else {
+        let Some(buffers) = self.mesh_records(layout.vertex_bytes(groups + 1), layout.primitive_bytes(groups + 1)) else {
             once!("no buffers for the records of an emulated mesh program: its draws are dropped");
             return None;
         };
@@ -3617,32 +3646,45 @@ impl State {
         true
     }
 
-    /// This list's buffers for emulated mesh programs, of `bytes` or more
-    /// for the records: draw arguments, vertices, primitives.
-    fn mesh_records(&mut self, bytes: u64) -> Option<[ID3D12Resource; 3]> {
-        if let Some(r) = &self.mesh_records
-            && r.bytes >= bytes
-        {
-            return Some([r.draws.clone(), r.vertices.clone(), r.primitives.clone()]);
+    /// The buffers for emulated mesh programs ([`MESH_RECORDS`]), with
+    /// `vertex_bytes` and `primitive_bytes` or more for the records: draw
+    /// arguments, vertices, primitives.
+    fn mesh_records(&mut self, vertex_bytes: u64, primitive_bytes: u64) -> Option<[ID3D12Resource; 3]> {
+        let fits = |r: &MeshRecords| r.vertex_bytes >= vertex_bytes && r.primitive_bytes >= primitive_bytes;
+        if let Some(r) = self.mesh_records.as_ref().filter(|r| fits(r)) {
+            return Some(r.buffers());
         }
-        let host = crate::host::host()?;
-        let bytes = bytes.next_power_of_two().max(1 << 20);
-        let draws = match &self.mesh_records {
-            Some(r) => r.draws.clone(),
-            None => host.uav_buffer(256)?,
-        };
-        let vertices = host.uav_buffer(bytes)?;
-        let primitives = host.uav_buffer(bytes)?;
-        crate::host::name(&draws, || "emulated mesh draw arguments".into());
-        crate::host::name(&vertices, || "emulated mesh vertices".into());
-        crate::host::name(&primitives, || "emulated mesh primitives".into());
-        self.mesh_records = Some(MeshRecords {
-            draws: draws.clone(),
-            vertices: vertices.clone(),
-            primitives: primitives.clone(),
-            bytes,
-        });
-        Some([draws, vertices, primitives])
+        let mut shared = MESH_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.as_ref().is_none_or(|r| !fits(r)) {
+            let host = crate::host::host()?;
+            let old = shared.as_ref();
+            let grown = |want: u64, had: Option<u64>| want.next_power_of_two().max(1 << 20).max(had.unwrap_or(0));
+            let (vb, pb) = (grown(vertex_bytes, old.map(|r| r.vertex_bytes)), grown(primitive_bytes, old.map(|r| r.primitive_bytes)));
+            let kept = |had: Option<(&ID3D12Resource, u64)>, bytes: u64| had.filter(|h| h.1 == bytes).map(|h| h.0.clone());
+            let draws = match old {
+                Some(r) => r.draws.clone(),
+                None => host.uav_buffer(256)?,
+            };
+            let vertices = match kept(old.map(|r| (&r.vertices, r.vertex_bytes)), vb) {
+                Some(b) => b,
+                None => host.uav_buffer(vb)?,
+            };
+            let primitives = match kept(old.map(|r| (&r.primitives, r.primitive_bytes)), pb) {
+                Some(b) => b,
+                None => host.uav_buffer(pb)?,
+            };
+            crate::host::name(&draws, || "emulated mesh draw arguments".into());
+            crate::host::name(&vertices, || "emulated mesh vertices".into());
+            crate::host::name(&primitives, || "emulated mesh primitives".into());
+            tracing::info!(
+                "the records of emulated mesh programs, one set for every list: now {} MB of vertices and {} MB of primitives",
+                vb >> 20,
+                pb >> 20
+            );
+            *shared = Some(MeshRecords { draws, vertices, primitives, vertex_bytes: vb, primitive_bytes: pb });
+        }
+        self.mesh_records = shared.clone();
+        self.mesh_records.as_ref().map(MeshRecords::buffers)
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per

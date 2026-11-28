@@ -942,6 +942,13 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    if let (Some(limit), Some(room)) = (crate::host::shared::cgroup_limit(), crate::host::shared::cgroup_room()) {
+        tracing::info!(
+            "memory, the run's limit (scripts/play.sh --ram-limit): {:.0} MB of {:.0} MB left, page cache it may take back counted in",
+            mb(room),
+            mb(limit)
+        );
+    }
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()

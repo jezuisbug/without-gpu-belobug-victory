@@ -84,6 +84,15 @@ impl Pending {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
                 None
+            } else if is_hung(&hashes(self)) {
+                SKIPPED_HUNG.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    key = self.key,
+                    shaders = ?self.shaders,
+                    "not made: the card hung in it in an earlier run on this machine and the kernel reset the card \
+                     (card-hung.txt beside the pipeline library; VICTORY_CARD_HUNG=0 makes it): its draws or dispatches are left out"
+                );
+                None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
@@ -102,6 +111,69 @@ impl Pending {
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines not made for being on the list of those the card hung in.
+static SKIPPED_HUNG: AtomicU64 = AtomicU64::new(0);
+
+/// The shaders of the pipelines the card hung in, in earlier runs on this
+/// machine (`card-hung.txt` beside the pipeline library, a line each:
+/// [`super::known::hung_line`]), loaded on first use. A diagnostics run
+/// with `VICTORY_CRUMBS=1` adds the one the card stood on when the kernel
+/// reset it ([`note_card_hung`]); left out after that, its draws and
+/// dispatches are dropped instead of the run ending (runs 11 and 12 on the
+/// Intel UHD ended so entering the world). `VICTORY_CARD_HUNG=0` leaves the
+/// file unread.
+static HUNG: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn hung<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    let mut all = HUNG.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(|| {
+        if std::env::var_os("VICTORY_CARD_HUNG").is_some_and(|v| v == "0") {
+            return Default::default();
+        }
+        let text = super::library::folder()
+            .and_then(|d| std::fs::read_to_string(d.join("card-hung.txt")).ok())
+            .unwrap_or_default();
+        let all = super::known::hung_shaders(&text);
+        if !all.is_empty() {
+            tracing::info!(
+                pipelines = all.len(),
+                "pipelines the card hung in in earlier runs are left out (card-hung.txt; VICTORY_CARD_HUNG=0 makes them)"
+            );
+        }
+        all
+    });
+    f(all)
+}
+
+fn is_hung(shaders: &str) -> bool {
+    hung(|all| all.contains(shaders))
+}
+
+/// The card hung in a pipeline of `shaders` ([`hashes`]) and the run is
+/// ending: it is named in `card-hung.txt`, once, for the runs after.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_card_hung(shaders: &str, why: &str) {
+    if !hung(|all| all.insert(shaders.to_owned())) {
+        return;
+    }
+    let Some(dir) = super::library::folder() else {
+        return;
+    };
+    use std::io::Write;
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("card-hung.txt"))
+        .and_then(|mut f| writeln!(f, "{}", super::known::hung_line(shaders, why)));
+    match written {
+        Ok(()) => tracing::error!(
+            shaders,
+            "the card hung in this pipeline: the next runs on this machine leave it out (card-hung.txt; VICTORY_CARD_HUNG=0 makes it)"
+        ),
+        Err(e) => tracing::warn!(shaders, error = %e, "the pipeline the card hung in could not be written down"),
+    }
+}
 
 /// The keys of the pipelines the driver's compiler crashed on
 /// (`warm-bad.txt` beside the pipeline library, a line each:
@@ -1105,6 +1177,18 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A pipeline the card hung in is not made again.
+    #[test]
+    fn a_pipeline_the_card_hung_in_is_not_made() {
+        let p = Pending::new(Vec::new(), None);
+        hung(|all| all.insert(hashes(&p)));
+        let before = SKIPPED_HUNG.load(Ordering::Relaxed);
+        p.make();
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(SKIPPED_HUNG.load(Ordering::Relaxed) > before);
+        hung(|all| all.remove(&hashes(&p)));
     }
 
     /// A pipeline the compiler crashed on is not made again: no compile.

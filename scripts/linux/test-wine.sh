@@ -4,6 +4,8 @@
 # PC's GPU. Needs scripts/linux/tools.sh first.
 # Usage: scripts/linux/test-wine.sh [crate (default victory-shader)] [--test <file>] [test filter and options]
 #   --test <file>   the crate's integration test tests/<file>.rs instead of its own tests
+# VICTORY_TEST_FEATURES=diagnostics builds the tests with those features (the
+# code of diagnostics builds, such as host/crumbs.rs, has tests of its own).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 crate=${1:-victory-shader}
@@ -14,6 +16,7 @@ if [[ ${1:-} == --test ]]; then
     which=(--test "$2")
     shift 2
 fi
+[[ -n ${VICTORY_TEST_FEATURES:-} ]] && which+=(--features "$VICTORY_TEST_FEATURES")
 tools=${VICTORY_TOOLS:-$HOME/.local/share/victory/tools}
 wine=${VICTORY_WINE:-$tools/wine/bin/wine}
 [[ -x $wine ]] || { echo "no Wine at $wine: run scripts/linux/tools.sh" >&2; exit 1; }

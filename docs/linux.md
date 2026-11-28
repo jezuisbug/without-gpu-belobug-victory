@@ -117,10 +117,37 @@ Wine binary is `VICTORY_WINE` (default `wine`).
 
 `scripts/play.sh` takes the options of `play.ps1` (`--safe`, `--ray-tracing`,
 `--fsr-4k quality|balanced|performance`, `--build`, `--set KEY=VALUE`) and sets
-the same switches. `--series-s` starts the Series S profile (`victory run
---console series-s`: 1080p output, about 5 ms faster on the 7900 XTX), the one
-to try first on an integrated GPU; like `play.ps1`, it names the `VICTORY_*` values left in the
-shell that it drops (pass them with `--set`). `--fsr-4k` needs AMD's
+the same switches. Like `play.ps1`, it names the `VICTORY_*` values left in the
+shell that it drops (pass them with `--set`).
+
+**The machine picks the console and the memory settings.** `victory run`
+reads the machine before the title starts (`crates/victory-gpu/src/profile.rs`):
+the adapter the host device will be made on, Vulkan's devices, the processor
+and the memory. The log's first lines say what it found and each choice with
+its reason (`machine ...`). `victory profile` gathers the same, plus what
+Direct3D 12 says the adapter can do (a device of its own), and writes it to
+`machine-profile.json` in the cache folder (`--json` prints it):
+
+```bash
+WINEPREFIX=~/.local/share/victory/prefix ~/.local/share/victory/tools/wine/bin/wine \
+    target/x86_64-pc-windows-msvc/diag/victory.exe profile
+```
+
+| the host GPU | console (`--console auto`, the default) | settings, where none is given | measured |
+|---|---|---|---|
+| integrated (its memory is the PC's; Vulkan's device type under Wine) | Series S | `VICTORY_TEXTURE_MAX=512`, `VICTORY_WINDOW_KB=1024`, `VICTORY_WINDOW_TAILS=1`, `VICTORY_CARD_AWAKE=0` | yes: runs 6 to 11 on this Intel UHD; the awake thread below |
+| a card of its own with under 10 GiB | Series S | `VICTORY_CARD_AWAKE=1` (the cap on streamed textures follows the card's budget already) | the console no; the awake thread on the 7900 XTX |
+| a card of its own with 10 GiB or more | Series X | `VICTORY_CARD_AWAKE=1`: this fork's settings, tuned on a 7900 XTX | yes: Series S was not worth it there (docs/findings.md) |
+| a card of its own, under 20 GiB of memory for the run (the PC's, or `--ram-limit`) | as above | `VICTORY_WINDOW_KB=1024`, `VICTORY_WINDOW_TAILS=1` | no |
+
+What was not measured is only said ("would take ...") unless
+`--set VICTORY_PROFILE=all`; `--set VICTORY_PROFILE=0` picks nothing (Series X,
+the settings as they are). So on this PC's Intel UHD `--series-s --low-ram`
+is no longer needed. `--series-s` and `--series-x` choose the console outright
+(1080p output for Series S, about 5 ms faster on the 7900 XTX), `--low-ram`
+sets its three values whatever the GPU, and `--set` overrides any of them.
+The shared-memory rules (`host/shared.rs`) take the device type from the same
+profile, where its adapter is the device's. `--fsr-4k` needs AMD's
 `amd_fidelityfx_upscaler_dx12.dll` in `VICTORY_FIDELITYFX_DIR` (README.md) and
 an AMD card that runs FSR 4; on an Intel GPU it cannot. It also sets
 `MESA_SHADER_CACHE_MAX_SIZE=16G`, since Mesa's 1 GiB default is too small for
@@ -429,6 +456,131 @@ registers a lane. One that did finish, in 53 s, had 157,383 instructions
 with 5,924 spills and 11,312 fills (`INTEL_DEBUG=cs`). `victory warm`
 stops each after 180 s and writes it down; a run then leaves it out.
 
+### Which command a lost card was on (`--crumbs`)
+
+vkd3d-proton gives no device-removed data, and its releases are built
+without its own breadcrumbs, so a GPU HANG said only "device-removed data;
+none". The kernel's error state names the work only with root
+(`sudo cat /sys/class/drm/card1/error`, kept until the next hang or until
+cleared with `echo 1 | sudo tee /sys/class/drm/card1/error`).
+
+Run 11 (2026-11-28 06:40, Series S, `--low-ram`, the memory limit at
+24,253 MiB) got past world entry, where run 10 had run the PC out of
+memory. The limit held: 20.3 GB at the peak. Of the mesh records' card
+buffers, 798 had been made for 414 MB, where run 10 made 733 for 6,814 MB.
+Then the frames went to 0.3 fps (3 s each, 4,099 draws). After 09:42:41
+nothing more was logged, and at 09:43:08 i915 said `GPU HANG ... in
+title-main ... context reset` (with a "Fence expiration time out" at
+09:43:01). The run ended with status 5.
+
+`scripts/play.sh --crumbs` (`VICTORY_CRUMBS=1`, diag build) names that
+command:
+
+- Before each command a host list notes (the title's draws, dispatches,
+  mesh dispatches, indirect executions, copies), the list writes two words
+  into memory the PC reads: its number and the command's place. It uses
+  `WriteBufferImmediate` with `MARKER_OUT`, which writes only once all
+  earlier work is done (`vkCmdWriteBufferMarkerAMD`, which Mesa's ANV has).
+  When the list closes, it writes its end.
+- When the card has stayed on one command for 3 s, the log says "the card
+  has been on one command for ..." with that command's text: its pipeline,
+  sizes and targets, the three before it and the next one. The report of
+  the device removal repeats it ("crumbs (VICTORY_CRUMBS): ...").
+- Tested on this Intel UHD: between two marks, 24 copies of 128 MiB kept
+  the first mark there for 251 ms.
+- The cost: every noted command waits for the one before it. On a
+  loading screen that is nothing; in the world, with thousands of draws a
+  frame, it is slower. Run 12 also spent 17 s a frame (all threads)
+  writing each draw's whole text; a draw's note now says only its kind and
+  pipeline when the crumbs are on without `VICTORY_D3D12_DRED=1` (a
+  dispatch keeps the whole text).
+
+Run 12 (2026-11-28 07:39, the same settings, now chosen by the machine
+profile, plus `--crumbs`) named it: 17 s after world entry the card stood
+for 3 s, and then until the kernel reset it, in the last command of a list,
+`dispatch 32x1x1 [compute a1bf269d5b19f025]`. Its loops run as many
+times as a count it reads from a buffer of 1 KiB says, and for a dispatch
+of 32 groups the card should be done in well under a millisecond; to stand
+there seconds the count must have been garbage, so that the loops ran to
+the translation's limit (2^20 iterations a loop, `lower.rs` `LOOP_LIMIT`).
+That is a reading of the program, not a measurement: what wrote the count
+is not known yet; 222 of the run's compute pipelines were left out (`warm-bad.txt`,
+Mesa's compiler not done in 180 s) and three were refused for asking for
+waves of 64 (this card has 8 to 32).
+
+**A pipeline the card hung in is left out in the runs after**
+(`card-hung.txt` beside the pipeline library, its shaders and why, a line
+each). With the crumbs on, a run whose card the kernel resets while it
+stood 3 s or more on one noted command writes that command's pipeline
+there; later runs on this machine do not make it, and its draws or
+dispatches are dropped instead of the run ending. A wrong picture where
+that pass was, rather than no picture. `VICTORY_CARD_HUNG=0` makes them all
+again; deleting the file forgets them. Run 12's line was written by hand
+from its log.
+
+### What the run uses: the usage line
+
+Every 5 s the log has a line `usage, the last 5 s: CPU ...; GPU ...; disk
+...; RAM ...` (`crates/victory-gpu/src/usage.rs`; `VICTORY_USAGE_SECONDS`,
+`0`: none), and the window's title shows the GPU and CPU shares:
+
+- CPU: this run's threads (`400 %` is four threads' worth, of `1200 %` on
+  12 threads) and the whole PC.
+- GPU: the kernel's own count of this process's work on each engine of the
+  card (`render`, `copy`, `video`), the card's clock now and its highest,
+  and the memory the card holds for it. It is the count `intel_gpu_top`
+  and the desktops' monitors show per process (Linux's DRM client
+  counters, `drm-engine-*` in `/proc/<pid>/fdinfo`).
+- Disk: what this run read from and wrote to the disk, and the busiest
+  disk's MB/s and the share of the time it was busy.
+- RAM: this run's resident memory, the PC's free memory, and the run's
+  limit.
+
+Under Wine `/proc/self` is the wineserver's (it opens the files: its
+`status` says `Name: wineserver`), so the run finds its own Linux process
+by a thread name of its own, which Wine gives to the Linux thread.
+
+The frame line's field that said "on the GPU" was the time the submitting
+thread stood waiting for the card. With submissions sent ahead that is
+0.0 whether the card works or not; it now says "waiting for the card".
+
+**Wine does use this GPU.** `victory.exe profile --gpu-check` sends a
+compute loop through Direct3D 12 for two seconds (vkd3d-proton, then
+winevulkan, Mesa's ANV and the kernel's i915) and prints what the kernel
+counted for the process. On this Intel UHD, 2026-11-28: idle `render 0 %`;
+with the loop, `render 100 %`, the card at 1,150 of 1,200 MHz. When the
+usage line shows little GPU in a run, the card is not being given work:
+the menus draw 4 to 11 things a frame, and in the world the CPU side is the
+wall (run 12: our recording threads 40 s a frame over 8 threads).
+
+To check the line against a count of no part of VIctory,
+`scripts/linux/gpu-usage.sh [seconds]` prints every process's share of
+each engine from the same kernel counters, without root. With
+`victory.exe profile --gpu-check` running beside it, it showed the Wine
+process at `render 99%` (2026-11-28). GNOME's Resources 1.10 showed 0 % in
+run 14's menus while the line said 9 to 58 %; why it leaves the Wine
+process out is not known.
+
+### The card kept awake takes an integrated GPU
+
+`VICTORY_CARD_AWAKE=1`, which play.sh set for every card, keeps one group
+of 64 threads counting on a compute queue so that a card of its own keeps
+its clocks up between submissions (`host/awake.rs`). This Intel UHD has one
+engine for drawing and compute (`rcs0`; no `ccs0` under
+`/sys/class/drm/card1/engine`), so that group shares it with all of the
+title's work. Measured with `host::awake`'s test under Wine here, the same
+work (8 dispatches of 4,096 groups) took 46.7 ms alone and 74.5 ms with the
+card kept awake (median of 15, three times the same). In run 12's menus the
+card had work queued nearly all of every 65 ms frame while the title's own
+took about 4.5 ms of it.
+
+The machine profile now chooses it: off on an integrated GPU, on for a
+card of its own (as before: on the 7900 XTX a captured frame of 30 ms took
+38-40 ms without it). `--set VICTORY_CARD_AWAKE=1` still turns it on.
+Run 13 (2026-11-28 08:48, the profile's choices, awake off): the menus went
+from 15 fps (65 ms frames, runs 11 and 12) to 30 fps (33.3 ms), the same
+number of draws.
+
 ### Sound that breaks while loading
 
 A streamed voice that runs out of input for a moment (loading takes every
@@ -533,6 +685,79 @@ On a card of its own under Wine, what is in use may read 0 MB the same way.
 That was not measured here. If it does, nothing lets go of the card's
 memory before the budget, and `VICTORY_TEXTURE_BUDGET_MB` is the limit to
 set.
+
+### When the PC runs out of memory
+
+The run of 2026-11-28 05:06 (Series S, `--low-ram`, no zram) ended the
+desktop session, and it looked as if the PC had restarted. The kernel had
+not restarted (`uptime -s` was the day before). What happened:
+
+- About 2 minutes in, the title entered the world. In the next 14 s the
+  PC's free memory fell from 11.5 GB to 3.2 GB. Three things grew:
+  - the windows of title memory, from 12 MB to 3,517 MB. They lay over
+    1,616 MB of title memory: in place was turned down for 2,220 of them,
+    as page-pool views;
+  - buffers in the card's memory, from 71 made to 733 (6.8 GB made);
+  - the host textures, by 660 MB.
+- The log does not say which card buffers those were. The likeliest are
+  the records of emulated mesh programs: the world's first mesh pipelines
+  came in those seconds. Each list had its own pair of record buffers,
+  made again after every reset of the list. One dispatch of 2,000 groups
+  of 32 KiB (128 vertices of 64 dwords) fills the 64 MiB a buffer holds,
+  and the primitive records were made as big as the vertex ones. Now
+  every list shares one set, which grows to the largest ever asked for,
+  and each kind is sized on its own (`draw.rs`, `MESH_RECORDS`). The log
+  says "the records of emulated mesh programs, one set for every list"
+  each time it grows. The next run's "card buffers" count shows whether
+  that was it.
+- At 05:09:44 systemd-oomd saw the session's memory pressure at 58.5 %
+  (its limit is 50 % for 20 s). It ended the cgroup with the most reclaim,
+  `org.gnome.Shell@ubuntu.service`. That took the compositor, Xwayland,
+  the terminal and the run with it (`XIO: fatal IO error 110` at the end of
+  the log). See it with
+  `journalctl -b 0 -u systemd-oomd` or `journalctl --user -b 0 | grep oom`.
+
+Since then, `scripts/play.sh` runs the title in a systemd scope of its own
+with a memory limit (`--ram-limit`):
+
+- By default the limit is the memory free at the start less 2 GiB.
+  `--ram-limit 20000` sets it in MiB, and `--ram-limit off` removes it.
+- Swap: all of zram, or 2 GiB of a disk's swap.
+- The kernel counts the integrated GPU's memory in the scope too. A probe
+  that filled Vulkan memory on the i915 driver, by the CPU or by the GPU,
+  was counted in its cgroup.
+- At the limit the run ends, and the rest of the PC keeps its memory.
+  The log's end line then says "the run took all of its memory limit".
+  If the limit was reached in the driver, the run may end with a device
+  removal instead. A fault in the card's memory at the limit is retried
+  and does not end the process: a probe stood at a 600 MB limit for two
+  minutes.
+- So VIctory reads the limit through `Z:\sys\fs\cgroup`, and takes what it
+  leaves as the free memory (`host/shared.rs`, `cgroup_room`). The rules
+  above let go of idle memory and make no more before the limit. The log
+  says "the run's memory has a limit" at the start. Each memory line is
+  followed by one with what is left of it.
+
+Less memory to begin with:
+
+- Close the browsers before a run. In that session Chrome, Chromium and
+  Telegram peaked at about 5 GB together, and the file indexer
+  `localsearch` at 3.3 GB.
+- zram set up with `sudo` until the next boot was gone after the restart
+  of 2026-11-27. To keep it on, install `systemd-zram-generator`, write
+  `/etc/systemd/zram-generator.conf` as below, then run
+  `sudo systemctl daemon-reload && sudo systemctl start systemd-zram-setup@zram0`:
+
+  ```ini
+  [zram0]
+  zram-size = ram / 2
+  compression-algorithm = zstd
+  swap-priority = 100
+  ```
+
+Not yet changed: windows that overlap are each copied (3,517 MB over
+1,616 MB of title memory in run 10; 3,497 MB over 1,714 MB in run 11).
+Copying their shared bytes once would take back about 1.8 GB.
 
 ## Stutter under Wine
 

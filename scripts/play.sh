@@ -8,11 +8,19 @@
 #   --ray-tracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 #   --fsr-4k P      PC FidelityFX 4.1.2 at 3840x2160, P quality, balanced or performance
 #                   (AMD's amd_fidelityfx_upscaler_dx12.dll in VICTORY_FIDELITYFX_DIR; README.md)
-#   --low-ram       for a PC whose GPU uses the RAM (an integrated one) and runs out of it:
-#                   streamed textures capped at 512, title-memory windows cut on a 1 MiB grid
-#                   from the asked address on (more copying, less RAM); docs/linux.md
+#   --low-ram       streamed textures capped at 512, title-memory windows cut on a 1 MiB grid
+#                   from the asked address on (more copying, less RAM), whatever the GPU; an
+#                   integrated GPU, or a run with under 20 GiB, takes them without it (docs/linux.md)
 #   --series-s      the Series S profile (`victory run --console series-s`): 1080p output,
-#                   lighter on the card, a softer picture; the one for an integrated GPU
+#                   lighter on the card, a softer picture
+#   --series-x      the Series X profile. Without either the console is `auto`: the host GPU
+#                   picks it, Series S on an integrated GPU or a card with under 10 GiB
+#   --ram-limit M   the most memory the run may take, in MiB (its RAM, an integrated GPU's
+#                   memory, the files it reads in): it runs in a systemd scope of its own, so
+#                   that at the limit the run ends and not the desktop. By default what the PC
+#                   has free at the start, less 2 GiB; "off": none (docs/linux.md)
+#   --crumbs        (diag build) each host list writes which command the card is on: when the card
+#                   hangs (GPU HANG, device lost) the log names that command; slower in the world
 #   --build B       diag (the default, the build all measurements are of) or release
 #   --set K=V       another setting, as many times as wanted: --set VICTORY_PANEL=1
 #   --log FILE      everything the run prints (VIctory's log, Wine, vkd3d-proton, DXVK) added
@@ -41,7 +49,7 @@ proton_prefix=${VICTORY_PROTON_PREFIX:-$HOME/.local/share/victory/proton}
 tools_wine=${VICTORY_TOOLS:-$HOME/.local/share/victory/tools}/wine/bin/wine
 [[ -x $tools_wine ]] || tools_wine=wine
 wine=${VICTORY_WINE:-$tools_wine}
-exe='' safe=0 rt=0 fsr='' console=series-x build=diag dry=0 log='' tee=0 warm=0 low_ram=0
+exe='' safe=0 rt=0 fsr='' console=auto build=diag dry=0 log='' tee=0 warm=0 low_ram=0 ram_limit=auto crumbs=0
 more=()
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -49,7 +57,10 @@ while [[ $# -gt 0 ]]; do
         --safe) safe=1; shift ;;
         --ray-tracing) rt=1; shift ;;
         --series-s) console=series-s; shift ;;
+        --series-x) console=series-x; shift ;;
         --low-ram) low_ram=1; shift ;;
+        --crumbs) crumbs=1; shift ;;
+        --ram-limit) ram_limit=${2:?--ram-limit needs MiB or off}; shift 2 ;;
         --fsr-4k) fsr=${2:?--fsr-4k needs quality, balanced or performance}; shift 2 ;;
         --build) build=${2:?--build needs diag or release}; shift 2 ;;
         --set) more+=("${2:?--set needs KEY=VALUE}"); shift 2 ;;
@@ -57,7 +68,7 @@ while [[ $# -gt 0 ]]; do
         --tee) tee=1; shift ;;
         --dry-run) dry=1; shift ;;
         --warm) warm=1; shift ;;
-        -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -68,9 +79,12 @@ done
 [[ -z $exe ]] || exe=$(realpath -m -- "$exe")
 [[ -z $log ]] || log=$(realpath -m -- "$log")
 [[ $build == diag || $build == release ]] || { echo "--build is diag or release" >&2; exit 2; }
+[[ $crumbs == 0 || $build == diag ]] || { echo "--crumbs needs the diag build" >&2; exit 2; }
 fsr=${fsr,,}
 [[ -z $fsr || $fsr == quality || $fsr == balanced || $fsr == performance ]] ||
     { echo "--fsr-4k is quality, balanced or performance" >&2; exit 2; }
+[[ $ram_limit == auto || $ram_limit == off || $ram_limit =~ ^[0-9]+$ ]] ||
+    { echo "--ram-limit is MiB or off" >&2; exit 2; }
 
 victory="$root/target/x86_64-pc-windows-msvc/$build/victory.exe"
 [[ -f $victory ]] || { echo "No $victory. Build it first: scripts/linux/build.sh $build"; exit 1; }
@@ -87,7 +101,9 @@ winpath() {
 declare -A settings=(
     [VICTORY_TEXTURE_NO_WAIT]=1 [VICTORY_RELAY]=2 [VICTORY_WIDE_BACK]=1 [VICTORY_CARD_REHASH_RUNS]=1
     [VICTORY_JOIN_COPIES]=1 [VICTORY_INDIRECT_WINDOW]=1 [VICTORY_RELAY_COPY]=1 [VICTORY_CARD_STEPS]=2
-    [VICTORY_INDIRECT_BATCH]=2 [VICTORY_MAP_THREADS]=1 [VICTORY_TITLE_PRIORITIES]=0 [VICTORY_CARD_AWAKE]=1
+    [VICTORY_INDIRECT_BATCH]=2 [VICTORY_MAP_THREADS]=1 [VICTORY_TITLE_PRIORITIES]=0
+    # (VICTORY_CARD_AWAKE comes from the machine profile: on a card of its
+    # own, off on an integrated GPU, where it takes the one engine.)
     [VICTORY_SHOW_AFTER]=1 [VICTORY_AMBIENT]=0.8 [VICTORY_D3D12_DRED]=light
     # The pipelines the title creates, written down for `--warm`.
     [VICTORY_PIPELINE_BOOK]=1
@@ -102,6 +118,7 @@ if [[ $low_ram == 1 ]]; then
     settings[VICTORY_TEXTURE_MAX]=512; settings[VICTORY_WINDOW_KB]=1024; settings[VICTORY_WINDOW_TAILS]=1
 fi
 [[ -n $fsr ]] && settings[VICTORY_FSR_4K]=$fsr
+[[ $crumbs == 1 ]] && settings[VICTORY_CRUMBS]=1
 declare -A given=()
 for kv in "${more[@]}"; do
     [[ $kv == *=* ]] || { echo "--set $kv: not KEY=VALUE" >&2; exit 2; }
@@ -167,6 +184,44 @@ if [[ $warm == 1 ]]; then
 else
     command=("${run[@]}" "$victory" run "$(winpath "$exe")" --execute --console "$console")
 fi
+# The run in a cgroup of its own with a memory limit (--ram-limit). Run 10 of
+# 2026-11-28 outgrew the RAM as it entered the world (an Intel iGPU, whose
+# memory is the PC's), and systemd-oomd ended the desktop session, not the
+# run: the screen went to the login and it looked like the PC had restarted.
+# In a scope the kernel counts the run's memory apart, the driver's buffers of
+# an integrated GPU too, and VIctory takes what the limit leaves as the free
+# memory (host/shared.rs, cgroup_room), so it lets go of memory before it.
+unit='' limit_mb='' swap_max=''
+if [[ $ram_limit != off ]]; then
+    if ! command -v systemd-run >/dev/null || ! systemctl --user show-environment >/dev/null 2>&1; then
+        echo "note: no systemd user session here: the run has no memory limit of its own (--ram-limit)" >&2
+    else
+        if [[ $ram_limit == auto ]]; then
+            limit_mb=$(( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) / 1024 - 2048 ))
+            (( limit_mb >= 4096 )) || limit_mb=4096
+        else
+            limit_mb=$ram_limit
+        fi
+        # Swap: all there is on zram (cheap); on a disk 2 GiB (a run that
+        # leans on a disk's swap stutters for minutes before it ends).
+        swap_max=2G
+        grep -q '^/dev/zram' /proc/swaps && swap_max=infinity
+        unit=victory-run-$$-$(date +%s)
+        command=(systemd-run --user --scope --quiet --unit="$unit"
+                 -p MemoryMax="${limit_mb}M" -p MemorySwapMax="$swap_max" -- "${command[@]}")
+    fi
+fi
+# Whether the kernel ended the run at its limit; then said, and the scope's
+# record let go.
+limit_note=''
+ended_at_limit() {
+    [[ -n $unit ]] || return 1
+    local result
+    result=$(systemctl --user show -p Result --value "$unit.scope" 2>/dev/null || true)
+    systemctl --user reset-failed "$unit.scope" >/dev/null 2>&1 || true
+    [[ $result == oom-kill ]] || return 1
+    limit_note="the run took all of its memory limit ($limit_mb MiB, --ram-limit) and the kernel ended it; the rest of the PC kept its memory (docs/linux.md, \"When the PC runs out of memory\")"
+}
 # No colour codes in a file (VIctory's log honours NO_COLOR).
 [[ -n $log ]] && export NO_COLOR=1
 settings_now() { env | grep -E '^(VICTORY_|WINE|STEAM_COMPAT|MESA_|VKD3D|DXVK|NO_COLOR)' | sort; }
@@ -176,7 +231,16 @@ if [[ $dry == 1 ]]; then
     [[ -z $log ]] || echo "log: added to $log$([[ $tee == 1 ]] && echo ', and on the terminal')"
     exit 0
 fi
-[[ -n $log ]] || exec "${command[@]}"
+if [[ -z $log ]]; then
+    [[ -n $unit ]] || exec "${command[@]}"
+    [[ -z $limit_mb ]] || echo "memory limit of the run: $limit_mb MiB (--ram-limit)" >&2
+    set +e
+    "${command[@]}"
+    status=$?
+    set -e
+    ended_at_limit && echo "run ended with status $status: $limit_note" >&2
+    exit "$status"
+fi
 
 # With --log: the run's stdout and stderr go to the end of the file. (Into a
 # file, not a terminal, Wine no longer breaks VIctory's lines at the
@@ -188,6 +252,7 @@ stamp() { date '+%F %T %z'; }
     echo "victory   $victory (built $(date -r "$victory" '+%F %T'))"
     echo "title     ${exe:-(none: victory warm --used)}"
     echo "with      ${run[*]}${victory_sync_kind:+ (waits: $victory_sync_kind)}"
+    echo "memory    ${limit_mb:+at most $limit_mb MiB (--ram-limit; swap $swap_max), scope $unit}${limit_mb:-no limit of its own}"
     settings_now | sed 's/^/setting   /'
 } >> "$log"
 echo "logging to $log$([[ $tee == 1 ]] && echo ' (and here)')" >&2
@@ -208,6 +273,7 @@ set -e
 trap - INT
 how=''
 [[ $interrupted == 0 ]] || how=', stopped with Ctrl+C'
+! ended_at_limit || how=", $limit_note"
 echo "=== $(stamp) run ended with status $status$how" >> "$log"
 echo "run ended with status $status$how; log: $log ($(du -h "$log" | cut -f1))" >&2
 exit "$status"

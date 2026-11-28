@@ -39,6 +39,32 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// The console the title sees: the one asked for, or with `auto` the one
+/// the machine profile picks (`victory_gpu::profile`; Series X with FSR
+/// 4K, which needs it, and where the profile picks none). The settings it
+/// takes are set here too, whatever the console, where the environment
+/// gives none; the log says each and why.
+#[cfg(windows)]
+fn settle_console(asked: Console, fsr: bool) -> victory_hle::console::Console {
+    use victory_hle::console::Console as Model;
+    use victory_hle::profile;
+    let machine = profile::detect();
+    // SAFETY: no thread of the title's or of the GPU's runs yet.
+    let picks = unsafe { profile::apply(machine) };
+    for line in machine.summary(&picks).lines() {
+        println!("machine        {line}");
+    }
+    match asked {
+        Console::SeriesX => Model::SeriesX,
+        Console::SeriesS => Model::SeriesS,
+        Console::Auto if fsr => {
+            println!("machine        console Xbox Series X: FSR 4K needs it");
+            Model::SeriesX
+        }
+        Console::Auto => picks.console.unwrap_or(Model::SeriesX),
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -58,6 +84,11 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    // The host GPU's class picks the console (`auto`) and settings for
+    // memory, before anything reads them.
+    let console = settle_console(console, fsr.is_some());
+    // What the run uses of the CPU, GPU, disk and memory, a line every few seconds.
+    victory_hle::usage::start();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -69,7 +100,7 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = if let Some(preset) = fsr {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
+        anyhow::ensure!(console == victory_hle::console::Console::SeriesX, "FSR 4K requires Series X mode");
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
@@ -123,10 +154,7 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    victory_hle::console::set(match console {
-        Console::SeriesX => victory_hle::console::Console::SeriesX,
-        Console::SeriesS => victory_hle::console::Console::SeriesS,
-    });
+    victory_hle::console::set(console);
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
