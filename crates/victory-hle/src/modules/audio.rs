@@ -564,19 +564,21 @@ fn pump(context: Context, voice: &mut Voice) {
     }
 }
 
-/// Decodes the next frame of the current input into `voice.pcm`; false
-/// when there is nothing left to decode.
 /// Whether an ended XMA voice goes on when the title gives it input again,
-/// and only whole blocks are published (`VICTORY_XMA_REFILL=1`, from
-/// codec-d/cool_fox fabb872a; off by default).
+/// and only whole blocks are published (from codec-d/cool_fox fabb872a; on
+/// by default as in ScarlettPort, `VICTORY_XMA_REFILL=0`: off). Without it a
+/// streamed voice that ran out of input once, as it can while loading takes
+/// every core, stays silent for good: the sound breaks off.
 fn xma_refill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_none_or(|v| v != "0"))
 }
 
+/// Decodes the next frame of the current input into `voice.pcm`; false
+/// when there is nothing left to decode.
 fn decode(context: Context, voice: &mut Voice) -> bool {
     if voice.ended {
-        // (`VICTORY_XMA_REFILL=1`: the title can refill either input while
+        // (`VICTORY_XMA_REFILL`: the title can refill either input while
         // the context stays enabled; the voice goes on once a valid buffer is
         // there, its decoder's overlap reset by the flush at its end.)
         if !xma_refill() || context.field(0, 20, 2) == 0 {
@@ -584,7 +586,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         }
         voice.ended = false;
         if context.field(2, 26, 5) == INPUT_INVALID {
-            context.set_field(2, 26, 5, 0);
+            // The invalid input and the end bit (31) both, as enabling does
+            // (ScarlettPort): the end bit left set told the title the voice
+            // had still ended.
+            context.set_field(2, 26, 6, 0);
         }
     }
     let channels = context.channels();
@@ -1341,6 +1346,33 @@ mod tests {
         assert_eq!(produced(&xma()), Some(26 * SAMPLES_PER_BLOCK));
         assert_eq!(context.field(0, 20, 2), 0, "input used up");
         assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        assert_eq!(context.field(2, 31, 1), 1, "ended");
+
+        // Given input again (the other buffer, as a streaming title does),
+        // the voice goes on, its end cleared.
+        if xma_refill() {
+            context.set(6, input_apu);
+            context.set_field(1, 0, 12, 2);
+            context.set_field(0, 21, 1, 1);
+            {
+                let xma = xma();
+                let mut slot = lock(&xma.voices[1]);
+                let voice = slot.as_mut().expect("the voice");
+                if voice.ended {
+                    assert!(decode(context, voice), "a frame of the new input");
+                }
+                assert!(!voice.ended);
+            }
+            assert_eq!(context.field(2, 26, 6), 0, "neither the invalid input nor the end are left");
+            for _ in 0..40 {
+                submit(ADVANCE_XMA_READ, &[1, 4]);
+                xma().pump();
+                if produced(&xma()) > Some(26 * SAMPLES_PER_BLOCK) {
+                    break;
+                }
+            }
+            assert!(produced(&xma()) > Some(26 * SAMPLES_PER_BLOCK), "the refilled voice played");
+        }
 
         // A count near `u32::MAX` wraps the read block like any other
         // (3 + 0xffff_ffff blocks on a ring of four is block 2); the sum

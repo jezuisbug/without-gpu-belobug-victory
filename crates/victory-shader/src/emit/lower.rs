@@ -15,7 +15,7 @@ use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
@@ -45,6 +45,129 @@ enum Eval {
     },
 }
 
+/// `VICTORY_REGS_IN_LDS=1`: a compute program of 32-lane console waves
+/// keeps the console's VGPRs in group memory, a slot of 32 bits for each
+/// register and thread, instead of in values the host's compiler must give
+/// registers. A value a block reads that another block wrote (or a join
+/// brings) is loaded from its register's slot where it is read; each block
+/// stores the registers it wrote when it ends. Values a block makes and
+/// reads itself stay values.
+///
+/// Each instruction stores the registers it wrote at once; a value read
+/// more than [`NEAR`] instructions after its own block wrote it is loaded
+/// again, each read its own load (inside a whole-wave section, values its
+/// block wrote stay values, and the section's writes are stored after it).
+///
+/// For hosts whose compiler does not finish a program that needs more
+/// registers than it has: Mesa's compiler for Intel GPUs gives a value of a
+/// 32-lane wave 4 of its 128 registers, and spilled for over 400 s on a
+/// program of 146 console VGPRs (65,258 values in 6,116 blocks) without an
+/// end (`docs/linux.md`). In group memory the program needs few registers
+/// at any point; each register read across blocks is a group-memory read.
+/// Only where the slots fit in the 32 KiB a group may have, beside the
+/// program's own LDS, and not for a console wave in two host waves.
+/// A value known when translating stays a constant.
+///
+/// `2`: the SGPRs s0 to s105 too (not VCC, M0, EXEC, SCC, lane masks or
+/// the translation's own scalars), a slot for each thread as well, where
+/// both fit; else the VGPRs alone.
+fn regs_in_lds() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_REGS_IN_LDS").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// See [`regs_in_lds`]: how many instructions after its writer a value of
+/// the same block is read as a value.
+const NEAR: usize = 8;
+
+/// The LDS a compute group may have (D3D12: 32 KiB).
+const GROUP_LDS_BYTES: u32 = 32 * 1024;
+
+/// See [`regs_in_lds`].
+struct RegsLds {
+    /// The first LDS dword of the slots, and the threads of a group (the
+    /// distance between one register's slot and the next's).
+    base: u32,
+    group: u32,
+    /// The slot of the register whose content each value is: VGPR n's is
+    /// n, SGPR n's the VGPR count plus n.
+    reg: HashMap<Value, u32>,
+    /// This thread's index in its group, made in the entry block.
+    tid: Option<V>,
+    /// The instruction of its block that wrote each value.
+    at: HashMap<Value, usize>,
+    /// The instruction being lowered, and whether a whole-wave section's.
+    inst: usize,
+    in_section: bool,
+}
+
+/// The slot ([`RegsLds::reg`]) of each value written or joined in `p`, of
+/// VGPRs and, with `scalars`, of SGPRs below VCC that never hold a lane
+/// mask (`is_mask`: a mask is not data a slot can hold, and a join of one
+/// with a number reads the mask as its number where it is joined).
+fn reg_slots(p: &Program, scalars: bool, is_mask: impl Fn(Value) -> bool) -> HashMap<Value, u32> {
+    let mut masks = HashSet::new();
+    for block in &p.blocks {
+        for phi in &block.phis {
+            if let Reg::S(n) = phi.reg
+                && (is_mask(phi.value) || phi.args.iter().any(|&a| is_mask(a)))
+            {
+                masks.insert(n);
+            }
+        }
+        for inst in &block.insts {
+            for &(reg, value) in &inst.writes {
+                if let Reg::S(n) = reg
+                    && is_mask(value)
+                {
+                    masks.insert(n);
+                }
+            }
+        }
+    }
+    let slot = |reg: Reg| match reg {
+        Reg::V(n) => Some(u32::from(n)),
+        Reg::S(n) if scalars && n < VCC && !masks.contains(&n) => Some(u32::from(p.vgprs) + u32::from(n)),
+        _ => None,
+    };
+    let mut out = HashMap::new();
+    for block in &p.blocks {
+        for phi in &block.phis {
+            if let Some(n) = slot(phi.reg) {
+                out.insert(phi.value, n);
+            }
+        }
+        for inst in &block.insts {
+            for &(reg, value) in &inst.writes {
+                if let Some(n) = slot(reg) {
+                    out.insert(value, n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The SGPRs below VCC `p` writes or joins: one past the highest.
+fn sgpr_slots(p: &Program) -> u32 {
+    let mut top = 0;
+    for block in &p.blocks {
+        let regs = block.phis.iter().map(|phi| phi.reg).chain(block.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.0)));
+        for reg in regs {
+            if let Reg::S(n) = reg
+                && n < VCC
+            {
+                top = top.max(u32::from(n) + 1);
+            }
+        }
+    }
+    top
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Val {
     I32(V),
@@ -69,6 +192,10 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Whether a loop sends lanes past its limit out of the program
+    /// (`abort_block`).
+    #[cfg(test)]
+    pub limit_aborts: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -391,6 +518,8 @@ struct Lower<'a> {
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
+    /// The console's VGPRs kept in group memory ([`regs_in_lds`]).
+    regs_lds: Option<RegsLds>,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -403,6 +532,8 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Where loops closed by a plain jump meet [`LOOP_LIMIT`].
+    limits: LimitExits,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -410,9 +541,101 @@ struct Lower<'a> {
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
 /// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
+/// loop: through the back edge's own branch where that is a branch, else
+/// through an exit of the loop ([`limit_exits`]). Only a loop with neither
+/// sends it out of the program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// Where the lanes past [`LOOP_LIMIT`] leave the loops closed by a plain
+/// jump (`s_branch` back to the header), as [`limit_exits`] finds them.
+#[derive(Debug, Default)]
+pub(super) struct LimitExits {
+    /// By IR block: the header of the loop whose limit that block's lane
+    /// branch tests, and the successor that leaves the loop.
+    at: HashMap<usize, (usize, usize)>,
+    /// The jumps back that test nothing: their loop meets its limit at
+    /// one of its exits.
+    counted_only: HashSet<usize>,
+}
+
+/// For each loop closed by a plain jump, the lane branch out of it that
+/// ends every iteration (its block dominates each such jump), the latest in
+/// reverse postorder: lanes past the limit take the way out there, as they
+/// do in a loop whose back edge is a branch. The jump only counts.
+///
+/// Without it the jump tested the limit and sent those lanes to the
+/// program's one end (`abort_block`): an edge out of every loop around it,
+/// into a block that every loop of the program shared (18 in one compute
+/// shader of 122 blocks). vkd3d-proton 3.1's DXIL-to-SPIR-V structuriser
+/// (dxil-spirv) recursed without end on such programs; on an Intel UHD under
+/// Wine (Mesa) the compile of 27 of a run's compute pipelines ran out of
+/// stack that way, and Mesa's compiler crashed on others. A loop with no
+/// such exit keeps the test.
+pub(super) fn limit_exits(p: &Program, st: &Structured) -> LimitExits {
+    let mut out = LimitExits::default();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rpo[b] = n;
+    }
+    let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        match idom[b] {
+            d if d == b || d == usize::MAX => return false,
+            d => b = d,
+        }
+    };
+    // As the lowering tells them (`counters`, `exit`).
+    let back = |from: usize, to: usize| rpo[from] != usize::MAX && rpo[to] <= rpo[from];
+    for &h in &order {
+        let latches: Vec<usize> = p.blocks[h].preds.iter().copied().filter(|&q| back(q, h)).collect();
+        let jumps: Vec<usize> = latches
+            .iter()
+            .copied()
+            .filter(|&q| st.exits[q] == LaneExit::Jump(h))
+            .collect();
+        if jumps.is_empty() || !latches.iter().all(|&q| dominates(h, q)) {
+            continue;
+        }
+        let mut inside = vec![false; p.blocks.len()];
+        inside[h] = true;
+        let mut work = latches;
+        while let Some(b) = work.pop() {
+            if !inside[b] {
+                inside[b] = true;
+                work.extend(p.blocks[b].preds.iter().copied().filter(|&q| rpo[q] != usize::MAX));
+            }
+        }
+        let site = order
+            .iter()
+            .copied()
+            .filter(|&b| inside[b] && !out.at.contains_key(&b))
+            .filter_map(|b| {
+                let LaneExit::Branch { taken, not_taken, .. } = st.exits[b] else {
+                    return None;
+                };
+                if back(b, taken) || back(b, not_taken) {
+                    return None;
+                }
+                let leaves = match (inside[taken], inside[not_taken]) {
+                    (true, false) => not_taken,
+                    (false, true) => taken,
+                    _ => return None,
+                };
+                jumps.iter().all(|&q| dominates(b, q)).then_some((b, leaves))
+            })
+            .next_back();
+        if let Some((b, leaves)) = site {
+            out.at.insert(b, (h, leaves));
+            out.counted_only.extend(jumps);
+        }
+    }
+    out
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -1647,6 +1870,15 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the host's shaders run on AMD RDNA hardware ([`set_host_rdna`]).
+pub(super) fn host_is_rdna() -> bool {
+    #[cfg(test)]
+    if let Some(bits) = TEST_RDNA.get() {
+        return bits != 0;
+    }
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
@@ -1966,6 +2198,9 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // the console's registers in group memory (`regs_in_lds`): first slot dword, group
+        // threads, whether the SGPRs too
+        let mut regs_lds: Option<(u32, u32, bool)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -2097,12 +2332,26 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            let fits = |regs: u32| regs > 0 && (s.lds_dwords + regs * group) * 4 <= GROUP_LDS_BYTES;
+            let vgprs = u32::from(p.vgprs);
+            let all = vgprs + sgpr_slots(p);
+            let mode = regs_in_lds();
+            if mode != 0 && halves.is_none() && exchange.is_none() && !x.native.wave64 {
+                let scalars = mode == 2 && fits(all);
+                let regs = if scalars { all } else { vgprs };
+                if fits(regs) {
+                    regs_lds = Some((s.lds_dwords, group, scalars));
+                    s.lds_dwords += regs * group;
+                }
+            }
         }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a
-        // plain jump (a lane still in it at the iteration limit leaves the
-        // program there, `abort_block`).
+        // plain jump that tests the limit itself (a lane still in it at the
+        // iteration limit leaves the program there, `abort_block`; where an
+        // exit of the loop tests it, `limit_exits`, the lane goes on past
+        // the loop).
         let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
@@ -2113,12 +2362,13 @@ impl<'a> Lower<'a> {
                 let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
                 at(from) != usize::MAX && at(to) <= at(from)
             };
+            let limits = limit_exits(p, x.st);
             let cut_short = x
                 .st
                 .exits
                 .iter()
                 .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)) && !limits.counted_only.contains(&b));
             let all = all_lane_blocks(x.st);
             (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
@@ -2291,11 +2541,25 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
+            regs_lds: regs_lds.map(|(base, group, scalars)| RegsLds {
+                base,
+                group,
+                reg: reg_slots(p, scalars, |v| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v)),
+                tid: None,
+                at: p
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.insts.iter().enumerate().flat_map(|(i, inst)| inst.writes.iter().map(move |w| (w.1, i))))
+                    .collect(),
+                inst: 0,
+                in_section: false,
+            }),
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            limits: LimitExits::default(),
         }
     }
 
@@ -2963,6 +3227,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.limits = limit_exits(p, self.x.st);
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -3002,13 +3267,26 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                let section = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end);
+                if let Some(r) = &mut self.regs_lds {
+                    (r.inst, r.in_section) = (i, section.is_some());
+                }
                 self.inst(b, i)?;
-                if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                if let Some(end) = section {
                     for j in i + 1..end {
+                        if let Some(r) = &mut self.regs_lds {
+                            r.inst = j;
+                        }
                         self.section_inst(b, j, i);
+                    }
+                    if self.regs_lds.is_some() {
+                        self.store_regs(b, i..end);
                     }
                     i = end;
                     continue;
+                }
+                if self.regs_lds.is_some() {
+                    self.store_regs(b, i..i + 1);
                 }
                 i += 1;
             }
@@ -3048,6 +3326,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            limit_aborts: self.abort.is_some(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3302,6 +3582,9 @@ impl<'a> Lower<'a> {
             self.read_phis.insert(v);
         }
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
+        if !is_mask && let Some(x) = self.reg_load(v)? {
+            return Ok(Val::I32(x));
+        }
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
                 return self.mask_dword(v).map(Val::I32);
@@ -3320,6 +3603,71 @@ impl<'a> Lower<'a> {
             return Ok(self.vals[&v]);
         }
         Err("a value defined after its use")
+    }
+
+    /// This thread's slot `n` in group memory ([`regs_in_lds`]).
+    fn reg_slot(&mut self, n: u32) -> V {
+        let Some(r) = &self.regs_lds else { unreachable!("regs_lds") };
+        let (base, group, tid) = (r.base, r.group, r.tid);
+        let tid = match tid {
+            Some(t) => t,
+            None => {
+                let (e, i32t) = (self.s.entry, self.s.t.i32);
+                let t = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                if let Some(r) = &mut self.regs_lds {
+                    r.tid = Some(t);
+                }
+                t
+            }
+        };
+        let c = self.cur;
+        let first = self.s.m.i32(base + n * group);
+        let index = self.s.m.bin(c, Bin::Add, first, tid);
+        let lds = self.s.lds();
+        self.s.m.element(c, lds, index)
+    }
+
+    /// `v` loaded from its register's slot ([`regs_in_lds`]): a VGPR value
+    /// another block wrote or a join brings. `None`: read as a value.
+    fn reg_load(&mut self, v: Value) -> Result<Option<V>, Why> {
+        let Some(r) = &self.regs_lds else { return Ok(None) };
+        let Some(&n) = r.reg.get(&v) else { return Ok(None) };
+        // (Entry values, which no block writes, stay values.)
+        let Some(&at) = self.def_block.get(&v) else { return Ok(None) };
+        if at == self.cur_ir
+            && !self.phi_at.contains_key(&v)
+            && (r.in_section || r.at.get(&v).is_some_and(|&w| r.inst.saturating_sub(w) <= NEAR))
+        {
+            return Ok(None);
+        }
+        match self.vals.get(&v) {
+            Some(&Val::Missing(w)) => return Err(w),
+            // (A value known when translating stays a constant.)
+            Some(&Val::I32(x)) if self.s.m.int_value(x).is_none() => {}
+            _ => return Ok(None),
+        }
+        let slot = self.reg_slot(n);
+        Ok(Some(self.s.m.load(self.cur, slot)))
+    }
+
+    /// Stores the registers instructions `insts` of block `b` wrote in their
+    /// slots ([`regs_in_lds`]).
+    fn store_regs(&mut self, b: usize, insts: std::ops::Range<usize>) {
+        let p = self.x.p;
+        let mut last = BTreeMap::new();
+        for inst in &p.blocks[b].insts[insts] {
+            for &(_, value) in &inst.writes {
+                if let Some(&n) = self.regs_lds.as_ref().and_then(|r| r.reg.get(&value)) {
+                    last.insert(n, value);
+                }
+            }
+        }
+        for (n, v) in last {
+            // (A constant too: a join may bring it beside other values.)
+            let Some(Val::I32(x)) = self.vals.get(&v).copied() else { continue };
+            let slot = self.reg_slot(n);
+            self.s.m.store(self.cur, slot, x);
+        }
     }
 
     /// Loads `v` if it is a barycentric input VGPR not loaded yet (see
@@ -13520,9 +13868,15 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.limits.counted_only.contains(&b) {
+                    // An exit of the loop tests the limit (`limit_exits`).
+                    let _ = self.count(t);
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -13551,6 +13905,20 @@ impl<'a> Lower<'a> {
                             .map_err(|w| unsupported(offset, w))?;
                         (c, taken, not_taken)
                     }
+                };
+                // A loop closed by a plain jump is left here at the
+                // iteration limit (`limit_exits`).
+                let cond = match self.limits.at.get(&b) {
+                    Some(&(h, leaves)) => {
+                        let (count, _) = self.counters[&h];
+                        let limit = self.limit();
+                        let (p, op) = if leaves == taken { (pred::IUGE, Bin::Or) } else { (pred::IULT, Bin::And) };
+                        let c = self.cur;
+                        let test = self.s.m.cmp(c, p, count, limit);
+                        self.s.m.tag(test, Tag::Counter);
+                        self.s.m.bin(c, op, cond, test)
+                    }
+                    None => cond,
                 };
                 // A back edge is taken only below the iteration limit.
                 let back =
@@ -13611,12 +13979,31 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let next = self.count(to);
+        let limit = self.limit();
+        let over = self.s.m.cmp(self.cur, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// A back edge to header `to`: the count goes up (the result).
+    fn count(&mut self, to: usize) -> V {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        next
+    }
+
+    /// [`LOOP_LIMIT`] for this program, as a constant.
+    fn limit(&mut self) -> V {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -13634,15 +14021,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
-        let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.tag(over, Tag::Counter);
-        over
+        self.s.m.i32(limit)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -14040,6 +14419,63 @@ mod tests {
             mesh_stride: 0,
         })
         .map(|_| ())
+    }
+
+    /// Two loops closed by a plain jump, one in the other, each left by a
+    /// branch in its middle: lanes past the iteration limit leave each loop
+    /// through that branch, and no edge goes out of both loops into one end
+    /// of the program (`limit_exits`).
+    #[test]
+    fn loops_closed_by_a_jump_meet_their_limit_at_their_own_exit() {
+        let words = [
+            0xBE80_0380, // 0: s_mov_b32 s0, 0
+            0x8000_8100, // 4: s_add_u32 s0, s0, 1 (the outer loop)
+            0x8001_8101, // 8: s_add_u32 s1, s1, 1 (the inner loop)
+            0xBF06_8001, // 12: s_cmp_eq_u32 s1, 0
+            0xBF85_0001, // 16: s_cbranch_scc1 -> 24
+            0xBF82_FFFC, // 20: s_branch -> 8
+            0xBF06_8000, // 24: s_cmp_eq_u32 s0, 0
+            0xBF85_0001, // 28: s_cbranch_scc1 -> 36
+            0xBF82_FFF8, // 32: s_branch -> 4
+            S_ENDPGM,    // 36
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let limits = super::limit_exits(&p, &st);
+        let at = |b: usize| p.blocks[b].offset;
+        // (the branch's block, the loop's header, the way out)
+        let mut sites: Vec<_> = limits.at.iter().map(|(&b, &(h, out))| (at(b), at(h), at(out))).collect();
+        sites.sort_unstable();
+        assert_eq!(sites, [(8, 8, 24), (24, 4, 36)]);
+        let mut jumps: Vec<_> = limits.counted_only.iter().map(|&b| at(b)).collect();
+        jumps.sort_unstable();
+        assert_eq!(jumps, [20, 32]);
+        let lowered = lower_with(&words, vec![], vec![]).unwrap();
+        assert!(!lowered.limit_aborts, "no lane leaves the program at the limit");
+    }
+
+    /// A loop closed by a plain jump whose only way out does not end every
+    /// iteration keeps the jump's own test.
+    #[test]
+    fn a_jump_closed_loop_without_an_exit_on_every_path_keeps_its_test() {
+        let words = [
+            0xBE80_0380, // 0: s_mov_b32 s0, 0
+            0x8000_8100, // 4: s_add_u32 s0, s0, 1 (the loop)
+            0xBF06_8000, // 8: s_cmp_eq_u32 s0, 0
+            0xBF85_0002, // 12: s_cbranch_scc1 -> 24 (past the way out)
+            0xBF06_8500, // 16: s_cmp_eq_u32 s0, 5
+            0xBF85_0001, // 20: s_cbranch_scc1 -> 28 (the way out)
+            0xBF82_FFFA, // 24: s_branch -> 4
+            S_ENDPGM,    // 28
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let limits = super::limit_exits(&p, &st);
+        assert!(limits.at.is_empty() && limits.counted_only.is_empty(), "{limits:?}");
+        let lowered = lower_with(&words, vec![], vec![]).unwrap();
+        assert!(lowered.limit_aborts);
     }
 
     /// Lowers a compute program with the root parameters `layout` (in user

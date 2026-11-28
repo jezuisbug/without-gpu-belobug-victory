@@ -180,9 +180,14 @@ pub fn helper_own() -> bool {
 /// thread: the group stands until Windows resets the card. (The console's
 /// barrier is the wave's, whatever lanes are live, and a wave that ended
 /// is not waited for.) `VICTORY_GROUP_SYNC`:
-/// - unset or `2`: every barrier waits, as before.
+/// - `2`: every barrier waits, as before; unset, on a host of AMD RDNA
+///   hardware (whose barrier is the console's).
 /// - `1`: the title's `s_barrier` waits only in a block every lane runs,
-///   in a program no lane can be cut out of at the iteration limit.
+///   in a program no lane can be cut out of at the iteration limit; unset,
+///   on any other host. On an Intel UHD under Wine (Mesa) the card hung
+///   twice entering the world with every barrier waiting, in a small
+///   compute dispatch (2 groups of 256 threads, then 27 of 512) that a
+///   30 s preemption timeout did not see end, and the kernel reset it.
 /// - `0`: no barrier waits, neither the title's nor the ones the
 ///   translation adds (wave64 programs in two host waves exchange through
 ///   them, so such programs compute wrong values). For one run that tells
@@ -192,12 +197,20 @@ pub fn helper_own() -> bool {
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn group_sync() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
-        Some("0") => 0,
-        Some("1") => 1,
-        _ => 2,
-    })
+    static ASKED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
+        Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        _ => None,
+    });
+    // Not kept: the host's hardware is told when its device is made.
+    group_sync_for(asked, lower::host_is_rdna())
+}
+
+/// [`group_sync`] for a setting and whether the host is AMD RDNA hardware.
+fn group_sync_for(asked: Option<u8>, rdna: bool) -> u8 {
+    asked.unwrap_or(if rdna { 2 } else { 1 })
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -234,6 +247,13 @@ pub fn builder_bounds() -> bool {
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
+/// `VICTORY_LOOP_FORM=1`: loops as LLVM's LoopSimplify leaves them (one
+/// back edge each, a latch of one loop), see `Module::simplify_loops`.
+pub fn loop_form() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_FORM").is_some_and(|v| v == "1"))
+}
+
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
@@ -1016,6 +1036,14 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn barriers_wait_everywhere_by_default_only_on_rdna() {
+        assert_eq!(super::group_sync_for(None, true), 2);
+        assert_eq!(super::group_sync_for(None, false), 1);
+        assert_eq!(super::group_sync_for(Some(2), false), 2);
+        assert_eq!(super::group_sync_for(Some(0), true), 0);
+    }
+
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;

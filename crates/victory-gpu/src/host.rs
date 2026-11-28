@@ -143,7 +143,9 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`,
+/// and no more than the run's own memory limit leaves it, if it has one
+/// ([`shared::cgroup_room`]).
 pub(crate) fn available_physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
@@ -151,7 +153,8 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    let free = ok.then_some(m.ullAvailPhys)?;
+    Some(shared::cgroup_room().map_or(free, |room| free.min(room)))
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -915,6 +918,23 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
+            if let Some(hint) = crate::tdr::removal_hint() {
+                text.push_str(&format!("; {hint}"));
+            }
+            // At the run's own memory limit the driver of an integrated GPU
+            // gets no more memory for the card (ENOMEM at submission, a
+            // device loss in Vulkan), and the run ends this way, not by the
+            // kernel (docs/linux.md, "When the PC runs out of memory").
+            if let (Some(limit), Some(room)) = (shared::cgroup_limit(), shared::cgroup_room())
+                && room < limit / 32
+            {
+                text.push_str(&format!(
+                    "; the run had used up its memory limit ({} of {} MB left, scripts/play.sh --ram-limit): \
+                     the card's driver could likely get no more memory",
+                    room >> 20,
+                    limit >> 20
+                ));
+            }
             log_removal_context();
         }
         match host.log_messages() {
@@ -1402,6 +1422,10 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
+    /// Its number in [`LIST_NOTES`] and in its name, with device-removed
+    /// data or crumbs ([`crumbs`]) on; 0 otherwise.
+    #[cfg(feature = "diagnostics")]
+    number: u32,
     /// With `VICTORY_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -1863,6 +1887,17 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
+}
+
+/// Whether draws' notes say only what draws and with which pipeline: when
+/// they are kept for the crumbs alone (`VICTORY_CRUMBS=1` without
+/// `VICTORY_D3D12_DRED=1`). The whole text (targets, viewports, every view
+/// the tables name) made each list call 0.3 ms slower in run 12 (notes 17 s
+/// a frame on all threads in the world, 0 in run 11); a dispatch keeps it,
+/// as the cards hung in dispatches.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn brief_notes() -> bool {
+    crumbs::on() && !dred_on()
 }
 
 /// Breadcrumbs and the faulting address, but no markers and no texts
@@ -3942,6 +3977,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod crumbs;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -4358,9 +4395,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
-            if dred_on() || dred_light() {
-                static NUMBER: AtomicU32 = AtomicU32::new(0);
-                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+            let mut number = 0;
+            #[cfg(feature = "diagnostics")]
+            if dred_on() || dred_light() || crumbs::on() {
+                // (From 1: a crumb of 0 is none written.)
+                static NUMBER: AtomicU32 = AtomicU32::new(1);
+                number = NUMBER.fetch_add(1, Ordering::Relaxed);
                 name(&list, || format!("victory host list {number}"));
                 let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                 if number.is_multiple_of(256) {
@@ -4395,6 +4435,8 @@ impl Host {
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
+                #[cfg(feature = "diagnostics")]
+                number,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
             })
@@ -6254,10 +6296,19 @@ impl Host {
     /// at and what the draws and dispatches in flight there run (or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        // Ours first: vkd3d-proton gives no device-removed data.
+        #[cfg(feature = "diagnostics")]
+        let crumbed = crumbs::at_loss();
+        #[cfg(feature = "diagnostics")]
+        if let Some((shaders, note)) = crumbs::hung_shaders() {
+            crate::pipeline::note_card_hung(&shaders, &format!("the card stood in it until the kernel reset the card: {note}"));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let crumbed = String::new();
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
-            return String::new();
+            return crumbed;
         };
-        let mut text = String::new();
+        let mut text = crumbed;
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
@@ -6629,6 +6680,11 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        // All its work is done (`crumbs`).
+        #[cfg(feature = "diagnostics")]
+        if self.number != 0 && crumbs::on() {
+            crumbs::mark(&self.list, self.number, crumbs::END);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -7141,7 +7197,8 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        let crumbed = self.number != 0 && crumbs::on();
+        if !dred_on() && !crumbed {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -7154,12 +7211,18 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred_on() {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
+            // Places from 1: the card is past the notes before this one.
+            if crumbed {
+                crumbs::mark(&self.list, self.number, at + 1);
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -9604,8 +9667,8 @@ impl Meter {
                 }
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                     {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                     GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                     {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} waiting for \
+                     the card, not how busy it was: see the usage line; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
@@ -9660,7 +9723,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{}", crate::usage::caption());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

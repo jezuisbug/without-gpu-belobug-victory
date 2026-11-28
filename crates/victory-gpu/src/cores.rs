@@ -4,7 +4,7 @@
 
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster) and its core (which two of them may share).
-fn cpu_sets() -> Vec<(u32, u8, u8)> {
+pub(crate) fn cpu_sets() -> Vec<(u32, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -33,7 +33,7 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
 
 /// The bytes of the last-level cache each processor set of group 0 shares,
 /// by set id (none known: empty).
-fn l3_of_sets() -> Vec<(u32, u32)> {
+pub(crate) fn l3_of_sets() -> Vec<(u32, u32)> {
     use windows_sys::Win32::System::SystemInformation::{
         GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,

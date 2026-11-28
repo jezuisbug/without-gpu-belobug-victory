@@ -30,6 +30,13 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+pub(crate) mod oom;
+/// The system's allocator, saying so when memory runs out (diagnostics
+/// builds count blocks in `copystat`'s, which reports the same).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: oom::Reporting = oom::Reporting;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -47,6 +54,10 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub mod profile;
+#[cfg(windows)]
+pub mod usage;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

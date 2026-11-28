@@ -46,7 +46,9 @@ What this fork adds to the merge:
 | Compiler guard | Taken over from Belobug for access violations. It now also takes `abort()` in the compiler, and a crash in the Vulkan driver behind winevulkan. The pipeline is left out and named in `warm-bad.txt`, and the run goes on |
 | Every end of the process is told | `abort()` in either C runtime, every exit the title asks for, and any end through `ntdll!NtTerminateProcess`. Each gives one line with its code and its callers as `module+offset` ([docs/linux.md](docs/linux.md), "How a run ended") |
 | One return block | DXIL with several `ret` made SPIR-V that Mesa refuses (`VK_ERROR_UNKNOWN` on every Mesa driver); now one return block |
-| XMA decoding | The decoder thread runs at high priority while loading takes every core, and the log says when voices ran dry (`VICTORY_XMA_PRIORITY`) |
+| XMA decoding | A streamed voice that ran out of input goes on when the title refills it, its end bit cleared (codec-d/cool_fox's refill, on by default as in ScarlettPort; `VICTORY_XMA_REFILL=0`: off). The decoder thread runs at high priority while loading takes every core, and the log says when voices ran dry (`VICTORY_XMA_PRIORITY`) |
+| Saves | A leftover version folder that cannot be removed is left for later instead of making the save unreadable; brief holds by a scanner are retried (from ScarlettPort; `VICTORY_SAVE_NO_WAIT=0`: retries always) |
+| Out of memory | A failed allocation says its size, the commit and the RAM free before the process ends (from ScarlettPort) |
 | Integrated-GPU memory | The HUD and the texture cap count the shared memory of an iGPU |
 | Linux tools | `scripts/linux/` installs Wine, vkd3d-proton and DXC without root, cross-builds `victory.exe`, runs the Windows tests on the GPU under Wine (`test-wine.sh`), and checks a PC (`check.py`); `scripts/play.sh` runs the title |
 
@@ -231,6 +233,9 @@ commits taken from elsewhere name the commit and its author.
   the ambient light idea, pipeline workers, the compiler guard, the HUD, and
   work by romainhedouin; merged here.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
+- **[ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)** (its
+  GPL-3.0-or-later `engine/`): the out-of-memory line, the save leftovers, the XMA
+  refill on by default. Its `runtime/xcl` (GPL-2.0-only) was not used.
 - **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
   reads into title memory.

@@ -249,4 +249,88 @@ mod tests {
         assert!(read.iter().enumerate().all(|(i, &b)| b == (i * 7 + i / 251) as u8));
         drop(awake);
     }
+
+    /// A fixed piece of work on a drawing queue of its own, sent `times`
+    /// times; the time each took to run, sorted (ms).
+    fn timed(host: &crate::host::Host, times: usize) -> Vec<f64> {
+        const WORK: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer sum : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint x = id.x;
+    [loop] for (uint i = 0; i < 2000u; i++) x = x * 1664525u + 1013904223u;
+    sum.Store((id.x & 63u) * 4u, x);
+}
+"#;
+        let code = crate::host::compile(WORK, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: plain object creation and a list of the test's own, waited
+        // for each time before it is sent again.
+        unsafe {
+            let device = &host.device;
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let (sum, _) = host.shared_buffer(256).unwrap();
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso).unwrap();
+            list.SetComputeRootSignature(&root);
+            list.SetComputeRootUnorderedAccessView(0, sum.GetGPUVirtualAddress());
+            // Some thousand groups: a frame's pass of a title, not one group.
+            for _ in 0..8 {
+                list.Dispatch(4096, 1, 1);
+            }
+            list.Close().unwrap();
+            let list: ID3D12CommandList = list.cast().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut took = Vec::new();
+            for n in 1..=times as u64 {
+                let at = std::time::Instant::now();
+                queue.ExecuteCommandLists(&[Some(list.clone())]);
+                queue.Signal(&fence, n).unwrap();
+                fence.SetEventOnCompletion(n, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                took.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            took.sort_by(f64::total_cmp);
+            took
+        }
+    }
+
+    /// What keeping the card awake costs the work beside it: the same work
+    /// timed with the thread off and on (measured: run with --nocapture).
+    #[test]
+    fn work_beside_the_awake_thread_is_timed() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let median = |t: &[f64]| t[t.len() / 2];
+        let _ = timed(host, 3);
+        let alone = timed(host, 15);
+        let awake = start(&host.device, || true).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let beside = timed(host, 15);
+        drop(awake);
+        let after = timed(host, 15);
+        eprintln!(
+            "the same work, median of 15 (min-max): alone {:.1} ms ({:.1}-{:.1}), with the card kept awake {:.1} ms ({:.1}-{:.1}), after {:.1} ms",
+            median(&alone),
+            alone[0],
+            alone[14],
+            median(&beside),
+            beside[0],
+            beside[14],
+            median(&after)
+        );
+        assert!(alone.iter().chain(&beside).all(|t| t.is_finite()));
+    }
 }

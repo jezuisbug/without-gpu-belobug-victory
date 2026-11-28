@@ -449,7 +449,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc(layout) };
-        if !at.is_null() {
+        if at.is_null() {
+            crate::oom::report(layout.size());
+        } else {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -459,7 +461,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
-        if !at.is_null() {
+        if at.is_null() {
+            crate::oom::report(layout.size());
+        } else {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -476,7 +480,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
-        if !moved.is_null() {
+        if moved.is_null() {
+            crate::oom::report(size);
+        } else {
             own(layout.size(), false);
             own(size, true);
             big(at, layout.size(), false);
@@ -936,6 +942,13 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    if let (Some(limit), Some(room)) = (crate::host::shared::cgroup_limit(), crate::host::shared::cgroup_room()) {
+        tracing::info!(
+            "memory, the run's limit (scripts/play.sh --ram-limit): {:.0} MB of {:.0} MB left, page cache it may take back counted in",
+            mb(room),
+            mb(limit)
+        );
+    }
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()

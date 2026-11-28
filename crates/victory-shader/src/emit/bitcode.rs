@@ -226,6 +226,8 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// [`Module::simplify_loops`] ran.
+    loops_simplified: bool,
 }
 
 impl Module {
@@ -526,6 +528,218 @@ impl Module {
         }
     }
 
+    /// Gives each loop one back edge and each back edge's block one loop,
+    /// as LLVM's LoopSimplify leaves DXC's loops (`VICTORY_LOOP_FORM=1`).
+    /// dxil-spirv's structurizer (vkd3d-proton 3.1) reads through a null
+    /// pointer, or recurses until the stack ends, finding post-dominators in
+    /// ten of the title's compute programs, whose loops have two latches, a
+    /// latch that also ends an inner loop, or exits to several places: in
+    /// this form five of them are converted (docs/linux.md).
+    pub fn simplify_loops(&mut self) {
+        self.loops_simplified = true;
+        // A block that branches back to two loop headers: its edge to the
+        // outer one (the earlier in reverse postorder) goes through a block
+        // of its own, the outer loop's latch.
+        let pos = self.positions();
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else { continue };
+            if pos[b] == usize::MAX || t == f || pos[t] > pos[b] || pos[f] > pos[b] {
+                continue;
+            }
+            let outer = if pos[t] < pos[f] { t } else { f };
+            let latch = self.new_block();
+            self.terminate(latch, Term::Br(outer));
+            self.phis_from(outer, &[b], latch);
+            let (t, f) = if outer == t { (latch, f) } else { (t, latch) };
+            self.terminate(b, Term::CondBr(c, t, f));
+        }
+        // A header with several back edges: they go to one latch, whose phis
+        // bring the header's what each of them brought.
+        let pos = self.positions();
+        let mut backs = vec![Vec::new(); self.blocks.len()];
+        for b in (0..self.blocks.len()).filter(|&b| pos[b] != usize::MAX) {
+            for &t in successors(self.blocks[b].term).iter() {
+                if pos[t] <= pos[b] && !backs[t].contains(&b) {
+                    backs[t].push(b);
+                }
+            }
+        }
+        for (h, from) in backs.into_iter().enumerate() {
+            if from.len() < 2 {
+                continue;
+            }
+            let latch = self.new_block();
+            self.terminate(latch, Term::Br(h));
+            self.phis_from(h, &from, latch);
+            for &b in &from {
+                let to = |t: usize| if t == h { latch } else { t };
+                let term = match self.blocks[b].term {
+                    Some(Term::Br(t)) => Term::Br(to(t)),
+                    Some(Term::CondBr(c, t, f)) => Term::CondBr(c, to(t), to(f)),
+                    _ => unreachable!("a back edge from a block without one"),
+                };
+                self.terminate(b, term);
+            }
+        }
+        // A loop's exits that lead to one block (each through an empty block
+        // of its own, or straight) leave through one exit block: DXC's
+        // `break`s share the loop's merge.
+        while self.share_exits() {}
+    }
+
+    /// See [`Module::simplify_loops`]: the first loop found whose exit edges
+    /// end at one block by more than one way has them go through one new
+    /// block; false when there is none.
+    fn share_exits(&mut self) -> bool {
+        let pos = self.positions();
+        let live = self.live();
+        let n = self.blocks.len();
+        let mut preds = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| pos[b] != usize::MAX) {
+            for &t in successors(self.blocks[b].term).iter() {
+                preds[t].push(b);
+            }
+        }
+        // Empty blocks that only pass control on: where to.
+        let forwards = |m: &Self, b: usize| match m.blocks[b].term {
+            Some(Term::Br(t)) if m.blocks[b].body.is_empty() && m.blocks[b].phis.iter().all(|&i| !live[i as usize]) => {
+                Some(t)
+            }
+            _ => None,
+        };
+        let latches: Vec<(usize, usize)> = (0..n)
+            .filter(|&b| pos[b] != usize::MAX)
+            .flat_map(|b| successors(self.blocks[b].term).iter().map(move |&t| (b, t)).collect::<Vec<_>>())
+            .filter(|&(b, t)| pos[t] <= pos[b])
+            .collect();
+        for (latch, header) in latches {
+            let mut body = vec![false; n];
+            body[header] = true;
+            let mut work = vec![latch];
+            while let Some(b) = work.pop() {
+                if !body[b] {
+                    body[b] = true;
+                    work.extend(&preds[b]);
+                }
+            }
+            // (from, through, to): an exit edge from `from`, through an empty
+            // block or none, to `to`.
+            let mut exits: Vec<(usize, Option<usize>, usize)> = Vec::new();
+            for b in (0..n).filter(|&b| body[b]) {
+                for &t in successors(self.blocks[b].term).iter() {
+                    if body[t] {
+                        continue;
+                    }
+                    match forwards(self, t) {
+                        Some(to) if preds[t].len() == 1 && !body[to] => exits.push((b, Some(t), to)),
+                        _ => exits.push((b, None, t)),
+                    }
+                }
+            }
+            let mut targets: Vec<usize> = exits.iter().map(|e| e.2).collect();
+            targets.sort_unstable();
+            targets.dedup();
+            for to in targets {
+                let group: Vec<_> = exits.iter().copied().filter(|e| e.2 == to).collect();
+                let mut from: Vec<usize> = group.iter().map(|e| e.0).collect();
+                from.sort_unstable();
+                from.dedup();
+                // One edge needs nothing, nor edges that all go to `to`
+                // already; two from one block cannot be told apart by a phi.
+                if group.len() < 2 || group.iter().all(|e| e.1.is_none()) || from.len() < group.len() {
+                    continue;
+                }
+                let exit = self.new_block();
+                self.terminate(exit, Term::Br(to));
+                // `to`'s phis: what came by these edges comes from `exit`,
+                // through a phi of `exit` with an entry for each edge's start.
+                for i in self.blocks[to].phis.clone() {
+                    let Op::Phi(incoming) = &self.insts[i as usize].op else { continue };
+                    let came = |b: usize| group.iter().find(|e| e.1.unwrap_or(e.0) == b).map(|e| e.0);
+                    let moved: Vec<(V, usize)> =
+                        incoming.iter().filter_map(|&(v, b)| came(b).map(|start| (v, start))).collect();
+                    let mut kept: Vec<(V, usize)> = incoming.iter().copied().filter(|&(_, b)| came(b).is_none()).collect();
+                    let ty = self.insts[i as usize].ty;
+                    let phi = self.phi(exit, ty);
+                    self.set_phi(phi, moved);
+                    kept.push((phi, exit));
+                    self.insts[i as usize].op = Op::Phi(kept);
+                }
+                for &(b, through, _) in &group {
+                    let old = through.unwrap_or(to);
+                    let new = |t: usize| if t == old { exit } else { t };
+                    let term = match self.blocks[b].term {
+                        Some(Term::Br(t)) => Term::Br(new(t)),
+                        Some(Term::CondBr(c, t, f)) => Term::CondBr(c, new(t), new(f)),
+                        other => other.expect("an exit edge from a block without one"),
+                    };
+                    self.terminate(b, term);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The phis of `block` take what they had from the blocks `from` from
+    /// `via` instead: one block of `from` passes it on as it is, several
+    /// through a phi of `via` each.
+    fn phis_from(&mut self, block: usize, from: &[usize], via: usize) {
+        for i in self.blocks[block].phis.clone() {
+            let Op::Phi(incoming) = &self.insts[i as usize].op else { continue };
+            let (moved, mut kept): (Vec<_>, Vec<_>) = incoming.iter().partition(|(_, b)| from.contains(b));
+            if moved.is_empty() {
+                continue;
+            }
+            let value = if let [(v, _)] = moved[..] {
+                v
+            } else {
+                let ty = self.insts[i as usize].ty;
+                let phi = self.phi(via, ty);
+                self.set_phi(phi, moved);
+                phi
+            };
+            kept.push((value, via));
+            self.insts[i as usize].op = Op::Phi(kept);
+        }
+    }
+
+    /// Each block's place in reverse postorder from the entry (`usize::MAX`
+    /// for those it does not reach).
+    fn positions(&self) -> Vec<usize> {
+        let mut pos = vec![usize::MAX; self.blocks.len()];
+        for (n, b) in self.reverse_postorder().into_iter().enumerate() {
+            pos[b] = n;
+        }
+        pos
+    }
+
+    /// The blocks the entry reaches, in reverse postorder: each after its
+    /// forward predecessors.
+    fn reverse_postorder(&self) -> Vec<usize> {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        post
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -541,6 +755,50 @@ impl Module {
     }
     pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
+    }
+
+    /// The blocks in the order they are written, and the latches folded
+    /// into their one predecessor (`fold[latch]`: that block and the
+    /// loop's header).
+    #[allow(clippy::type_complexity)]
+    fn layout(&self, live: &[bool]) -> (Vec<usize>, Vec<Option<(usize, usize)>>) {
+        // Blocks are laid out in reverse postorder, so every block follows
+        // its forward predecessors (drivers take a branch to an earlier
+        // block for a loop's back edge).
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let post = self.reverse_postorder();
+        let mut pos = vec![u64::MAX; self.blocks.len()];
+        for (n, &b) in post.iter().enumerate() {
+            pos[b] = n as u64;
+        }
+        // An empty latch (only a branch back to its loop header) is folded
+        // into its one predecessor, so the exiting block is the latch as in
+        // DXC's loops; the AMD driver hangs on divergent loops otherwise.
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        for &b in &post {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut fold = vec![None; self.blocks.len()];
+        // After `simplify_loops`, not into a block that already branches
+        // back to another loop's header: that would make it the latch of two.
+        let form = self.loops_simplified;
+        for &b in &post {
+            let blk = &self.blocks[b];
+            if let (Some(Term::Br(h)), true, [p]) = (
+                blk.term,
+                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
+                &preds[b][..],
+            ) && pos[h] < pos[b]
+                && !succs(*p).contains(&h)
+                && !(form && succs(*p).iter().any(|&s| s != b && pos[s] <= pos[*p]))
+            {
+                fold[b] = Some((*p, h));
+            }
+        }
+        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
+        (layout, fold)
     }
 
     /// The module as bitcode.
@@ -711,57 +969,7 @@ impl Module {
         // Phis nothing reads are left out (one register per phi makes many).
         let live = self.live();
 
-        // Blocks are laid out in reverse postorder, so every block follows
-        // its forward predecessors (drivers take a branch to an earlier
-        // block for a loop's back edge).
-        let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
-        for (n, &b) in post.iter().enumerate() {
-            pos[b] = n as u64;
-        }
-        // An empty latch (only a branch back to its loop header) is folded
-        // into its one predecessor, so the exiting block is the latch as in
-        // DXC's loops; the AMD driver hangs on divergent loops otherwise.
-        let mut preds = vec![Vec::new(); self.blocks.len()];
-        for &b in &post {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        let mut fold = vec![None; self.blocks.len()];
-        for &b in &post {
-            let blk = &self.blocks[b];
-            if let (Some(Term::Br(h)), true, [p]) = (
-                blk.term,
-                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
-                &preds[b][..],
-            ) && pos[h] < pos[b]
-                && !succs(*p).contains(&h)
-            {
-                fold[b] = Some((*p, h));
-            }
-        }
-        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
+        let (layout, fold) = self.layout(&live);
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
@@ -881,6 +1089,12 @@ impl Module {
                         r.clear();
                         r.push(u64::from(inst.ty.0));
                         for &(v, b) in incoming {
+                            // An edge from a block the entry does not reach
+                            // is not written: the block is not either, and
+                            // its number would be past the last block's.
+                            if fold[b].is_none() && pos[b] == u64::MAX {
+                                continue;
+                            }
                             r.push(signed(i64::from(inst_id) - i64::from(abs(v))));
                             r.push(from(b));
                         }
@@ -964,6 +1178,44 @@ impl std::ops::Deref for Succs {
     type Target = [usize];
     fn deref(&self) -> &[usize] {
         &self.to[..self.len]
+    }
+}
+
+impl Module {
+    /// The blocks the entry reaches from which no `ret` is reached (code that
+    /// loops for ever), and the graph as text: `block: successors`, a `ret`
+    /// as `ret`.
+    pub(crate) fn control_flow(&self) -> (Vec<usize>, String) {
+        let n = self.blocks.len();
+        let mut reached = vec![false; n];
+        for b in self.reverse_postorder() {
+            reached[b] = true;
+        }
+        let mut preds = vec![Vec::new(); n];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &t in successors(block.term).iter() {
+                if t < n {
+                    preds[t].push(b);
+                }
+            }
+        }
+        let mut out = vec![false; n];
+        let mut work: Vec<usize> = (0..n).filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret))).collect();
+        while let Some(b) = work.pop() {
+            if !out[b] {
+                out[b] = true;
+                work.extend(&preds[b]);
+            }
+        }
+        let mut text = String::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            use std::fmt::Write;
+            let _ = match block.term {
+                Some(Term::Ret) => writeln!(text, "{b}: ret"),
+                term => writeln!(text, "{b}: {:?}{}", &*successors(term), if reached[b] { "" } else { " (unreached)" }),
+            };
+        }
+        ((0..n).filter(|&b| reached[b] && !out[b]).collect(), text)
     }
 }
 
@@ -1259,6 +1511,122 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    /// The block numbers each block branches to, `ret` as none.
+    fn edges(m: &Module) -> Vec<Vec<usize>> {
+        m.blocks.iter().map(|b| successors(b.term).to_vec()).collect()
+    }
+
+    /// The incoming (value, block) pairs of a phi.
+    fn incoming(m: &Module, phi: V) -> Vec<(V, usize)> {
+        let V::Inst(i) = phi else { panic!() };
+        let Op::Phi(inc) = &m.insts[i as usize].op else { panic!("not a phi") };
+        inc.clone()
+    }
+
+    /// A header with two back edges gets one latch, and the header's phi
+    /// takes both values through a phi of the latch.
+    #[test]
+    fn two_back_edges_go_through_one_latch() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1 = m.int(1);
+        let c = m.int_const(i1, 1);
+        let (zero, one, two) = (m.int_const(i32t, 0), m.int_const(i32t, 1), m.int_const(i32t, 2));
+        let [entry, head, a, b, exit] = [(); 5].map(|()| m.new_block());
+        m.terminate(entry, Term::Br(head));
+        let phi = m.phi(head, i32t);
+        m.set_phi(phi, vec![(zero, entry), (one, a), (two, b)]);
+        m.terminate(head, Term::CondBr(c, a, b));
+        m.terminate(a, Term::CondBr(c, head, exit));
+        m.terminate(b, Term::CondBr(c, head, exit));
+        m.terminate(exit, Term::Ret);
+        m.simplify_loops();
+        let e = edges(&m);
+        let latch = e[a][0];
+        assert_ne!(latch, head);
+        assert_eq!(e[b][0], latch);
+        assert_eq!(e[latch], [head]);
+        let inc = incoming(&m, phi);
+        assert_eq!(inc.len(), 2);
+        assert!(inc.contains(&(zero, entry)));
+        let (merged, from) = inc.into_iter().find(|&(_, f)| f != entry).unwrap();
+        assert_eq!(from, latch);
+        assert_eq!(incoming(&m, merged), [(one, a), (two, b)]);
+        // Done once: a second time changes nothing.
+        let blocks = m.blocks.len();
+        m.simplify_loops();
+        assert_eq!(m.blocks.len(), blocks);
+    }
+
+    /// A block that branches back to an inner and an outer loop's header
+    /// reaches the outer one through a latch of the outer loop alone, and
+    /// writing the module does not fold that latch back into it.
+    #[test]
+    fn a_latch_of_two_loops_is_split() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1 = m.int(1);
+        let c = m.int_const(i1, 1);
+        let (zero, one) = (m.int_const(i32t, 0), m.int_const(i32t, 1));
+        let [entry, outer, inner, latch, exit] = [(); 5].map(|()| m.new_block());
+        m.terminate(entry, Term::Br(outer));
+        let phi = m.phi(outer, i32t);
+        m.set_phi(phi, vec![(zero, entry), (one, latch)]);
+        m.terminate(outer, Term::Br(inner));
+        m.terminate(inner, Term::CondBr(c, latch, exit));
+        m.terminate(latch, Term::CondBr(c, inner, outer));
+        m.terminate(exit, Term::Ret);
+        m.simplify_loops();
+        let e = edges(&m);
+        assert_eq!(e[latch][0], inner);
+        let own = e[latch][1];
+        assert_ne!(own, outer);
+        assert_eq!(e[own], [outer]);
+        assert_eq!(incoming(&m, phi), [(zero, entry), (one, own)]);
+        // The writer's fold of empty latches leaves it where it is; in a
+        // module whose loops were not simplified it folds it, as before.
+        let live = m.live();
+        assert!(m.layout(&live).1[own].is_none());
+        m.loops_simplified = false;
+        assert_eq!(m.layout(&live).1[own], Some((latch, outer)));
+    }
+
+    /// Two exits of a loop that lead to one block, each through an empty
+    /// block of its own, leave through one exit block; the latch's exit to
+    /// elsewhere is left as it is.
+    #[test]
+    fn exits_to_one_block_share_one_exit() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1 = m.int(1);
+        let c = m.int_const(i1, 1);
+        let (one, two) = (m.int_const(i32t, 1), m.int_const(i32t, 2));
+        let [entry, head, a, latch, f1, f2, merge, end] = [(); 8].map(|()| m.new_block());
+        m.terminate(entry, Term::Br(head));
+        m.terminate(head, Term::CondBr(c, a, f1));
+        m.terminate(a, Term::CondBr(c, latch, f2));
+        m.terminate(latch, Term::CondBr(c, head, end));
+        m.terminate(f1, Term::Br(merge));
+        m.terminate(f2, Term::Br(merge));
+        let phi = m.phi(merge, i32t);
+        m.set_phi(phi, vec![(one, f1), (two, f2)]);
+        m.terminate(merge, Term::Br(end));
+        m.terminate(end, Term::Ret);
+        m.simplify_loops();
+        let e = edges(&m);
+        let exit = e[head][1];
+        assert_eq!(e[a][1], exit);
+        assert!(![f1, f2, merge].contains(&exit));
+        assert_eq!(e[exit], [merge]);
+        assert_eq!(e[latch], [head, end]);
+        let [(shared, from)] = incoming(&m, phi)[..] else { panic!("one entry") };
+        assert_eq!(from, exit);
+        assert_eq!(incoming(&m, shared), [(one, head), (two, a)]);
+        let blocks = m.blocks.len();
+        m.simplify_loops();
+        assert_eq!(m.blocks.len(), blocks, "done once");
     }
 
     /// Two returns become branches to one return block; one is left as it is.

@@ -84,6 +84,15 @@ impl Pending {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
                 None
+            } else if is_hung(&hashes(self)) {
+                SKIPPED_HUNG.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    key = self.key,
+                    shaders = ?self.shaders,
+                    "not made: the card hung in it in an earlier run on this machine and the kernel reset the card \
+                     (card-hung.txt beside the pipeline library; VICTORY_CARD_HUNG=0 makes it): its draws or dispatches are left out"
+                );
+                None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
@@ -103,10 +112,75 @@ impl Pending {
 /// crashes on.
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 
+/// Pipelines not made for being on the list of those the card hung in.
+static SKIPPED_HUNG: AtomicU64 = AtomicU64::new(0);
+
+/// The shaders of the pipelines the card hung in, in earlier runs on this
+/// machine (`card-hung.txt` beside the pipeline library, a line each:
+/// [`super::known::hung_line`]), loaded on first use. A diagnostics run
+/// with `VICTORY_CRUMBS=1` adds the one the card stood on when the kernel
+/// reset it ([`note_card_hung`]); left out after that, its draws and
+/// dispatches are dropped instead of the run ending (runs 11 and 12 on the
+/// Intel UHD ended so entering the world). `VICTORY_CARD_HUNG=0` leaves the
+/// file unread.
+static HUNG: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn hung<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    let mut all = HUNG.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(|| {
+        if std::env::var_os("VICTORY_CARD_HUNG").is_some_and(|v| v == "0") {
+            return Default::default();
+        }
+        let text = super::library::folder()
+            .and_then(|d| std::fs::read_to_string(d.join("card-hung.txt")).ok())
+            .unwrap_or_default();
+        let all = super::known::hung_shaders(&text);
+        if !all.is_empty() {
+            tracing::info!(
+                pipelines = all.len(),
+                "pipelines the card hung in in earlier runs are left out (card-hung.txt; VICTORY_CARD_HUNG=0 makes them)"
+            );
+        }
+        all
+    });
+    f(all)
+}
+
+fn is_hung(shaders: &str) -> bool {
+    hung(|all| all.contains(shaders))
+}
+
+/// The card hung in a pipeline of `shaders` ([`hashes`]) and the run is
+/// ending: it is named in `card-hung.txt`, once, for the runs after.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_card_hung(shaders: &str, why: &str) {
+    if !hung(|all| all.insert(shaders.to_owned())) {
+        return;
+    }
+    let Some(dir) = super::library::folder() else {
+        return;
+    };
+    use std::io::Write;
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("card-hung.txt"))
+        .and_then(|mut f| writeln!(f, "{}", super::known::hung_line(shaders, why)));
+    match written {
+        Ok(()) => tracing::error!(
+            shaders,
+            "the card hung in this pipeline: the next runs on this machine leave it out (card-hung.txt; VICTORY_CARD_HUNG=0 makes it)"
+        ),
+        Err(e) => tracing::warn!(shaders, error = %e, "the pipeline the card hung in could not be written down"),
+    }
+}
+
 /// The keys of the pipelines the driver's compiler crashed on
-/// (`warm-bad.txt` beside the pipeline library, one key to a line, then
-/// anything; `#` begins a comment), loaded on first use. `VICTORY_WARM_BAD=0`
-/// leaves the file unread.
+/// (`warm-bad.txt` beside the pipeline library, a line each:
+/// [`super::known::bad_line`]; `#` begins a comment) that this translator
+/// and driver have not made since ([`super::known::run_bad_keys`]), loaded
+/// on first use.
+/// `VICTORY_WARM_BAD=0` leaves the file unread.
 static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 
 fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
@@ -115,15 +189,26 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
         if std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0") {
             return Default::default();
         }
-        let listed = super::library::folder()
-            .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
-            .unwrap_or_default();
-        listed
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .filter_map(|l| l.split_whitespace().next())
-            .map(str::to_owned)
-            .collect()
+        let read = |name: &str| {
+            super::library::folder()
+                .and_then(|d| std::fs::read_to_string(d.join(name)).ok())
+                .unwrap_or_default()
+        };
+        let (bad, fingerprint) = (read("warm-bad.txt"), super::known::fingerprint());
+        let keys = super::known::run_bad_keys(&bad, &read("warm-done.txt"), &fingerprint);
+        if !keys.is_empty() {
+            let ours: std::collections::HashSet<&str> = super::known::bad_keys(&bad, &fingerprint).collect();
+            let others = keys.iter().filter(|k| !ours.contains(k.as_str())).count();
+            tracing::info!(
+                fingerprint,
+                "pipelines left out, the driver's compiler having failed on them (warm-bad.txt; VICTORY_WARM_BAD=0 \
+                 makes them): {}, {} under this translator and driver, {others} under an earlier one that \
+                 `victory warm` (play.sh --warm) has not made again under this one",
+                keys.len(),
+                keys.len() - others
+            );
+        }
+        keys
     });
     f(keys)
 }
@@ -151,11 +236,25 @@ static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 /// Per worker slot: its compile ended in the C runtime's `abort()`
 /// ([`compiler_aborted`]), not in an access violation.
 static ABORTED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+/// Per worker slot: its compile ran out of stack ([`compiler_crashed`]).
+static OVERFLOWED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+
+/// The stack of a thread that makes host pipelines: the workers, and a
+/// `victory warm` process's. vkd3d-proton's dxil-spirv (3.1) walks a
+/// shader's control flow recursively; on an Intel UHD under Wine some
+/// translated compute shaders took it down without end (8,000 levels in the
+/// 1 MiB of a process's first thread, and 256 MiB did not do), and a worker
+/// went with each. The guard takes those; this much stack is for walks that
+/// are only deep.
+pub(crate) const COMPILE_STACK: usize = 8 << 20;
 /// Workers the guard took out of a crashed or aborted compile, over the run.
 static CAUGHT: AtomicU64 = AtomicU64::new(0);
-/// What each slot's worker is making, and whether it takes passes over the
-/// screen alone. Never locked by the handler.
-static ACTIVE_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool)>>> = Mutex::new(Vec::new());
+/// What each slot's worker is making, whether it takes passes over the
+/// screen alone, and since when. Never locked by the handler.
+static ACTIVE_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool, Instant)>>> = Mutex::new(Vec::new());
+/// Per worker slot: the minutes of its compile already logged
+/// ([`long_compiles`]).
+static TOLD: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 
 thread_local! {
     /// This worker's slot (`usize::MAX`: none).
@@ -176,7 +275,8 @@ impl Compile {
             if jobs.len() < MAX_SLOTS {
                 jobs.resize(MAX_SLOTS, None);
             }
-            jobs[slot] = Some((p.clone(), screens_only));
+            jobs[slot] = Some((p.clone(), screens_only, Instant::now()));
+            TOLD[slot].store(0, Ordering::Relaxed);
             COMPILING.set(true);
         }
         Compile { slot }
@@ -233,16 +333,21 @@ fn guard_start() {
 }
 
 /// The handler: a worker inside a compile read or wrote one of the first
-/// pages. See [`guard_start`].
+/// pages, or ran out of stack (see [`COMPILE_STACK`]; without this the
+/// worker ended and its pipeline stayed waiting). See [`guard_start`].
+/// Little stack is left after an overflow: this needs little.
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
     const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
+    const STACK_OVERFLOW: i32 = 0xc000_00fd_u32 as i32;
     const CONTINUE_SEARCH: i32 = 0;
     // SAFETY: the system passes a live record.
     let record = unsafe { &*(*info).ExceptionRecord };
-    if record.ExceptionCode != ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[1] >= 0x10000 {
+    let overflow = record.ExceptionCode == STACK_OVERFLOW;
+    let low = record.ExceptionCode == ACCESS_VIOLATION && record.NumberParameters >= 2 && record.ExceptionInformation[1] < 0x10000;
+    if !(overflow || low) {
         return CONTINUE_SEARCH;
     }
     if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
@@ -253,7 +358,9 @@ unsafe extern "system" fn compiler_crashed(
         return CONTINUE_SEARCH;
     }
     let _ = COMPILING.try_with(|c| c.set(false));
-    FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+    let address = if record.NumberParameters >= 2 { record.ExceptionInformation[1] } else { 0 };
+    FAULT_ADDR[slot].store(address as u64, Ordering::Relaxed);
+    OVERFLOWED[slot].store(overflow, Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the system passes a live context.
     FAULT_RIP[slot].store(unsafe { (*(*info).ContextRecord).Rip }, Ordering::Relaxed);
@@ -478,11 +585,13 @@ fn say_abort(slot: usize) {
 
 /// The thread that deals with the workers the compiler crashed under.
 fn watch() {
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     loop {
         let event = CRASH_EVENT.load(Ordering::Acquire);
-        // SAFETY: the event lives as long as the process.
-        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, INFINITE) };
+        // SAFETY: the event lives as long as the process. Woken every 10 s
+        // too, for the compiles that go on and on.
+        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, 10_000) };
+        long_compiles();
         for slot in 0..MAX_SLOTS {
             if CRASHED[slot].swap(false, Ordering::AcqRel) {
                 if ABORTED[slot].load(Ordering::Relaxed) {
@@ -495,13 +604,89 @@ fn watch() {
     }
 }
 
+/// `p` goes on the list of the pipelines left out (`warm-bad.txt`, read by
+/// the next runs and by `victory warm`), once; false if it was there.
+fn write_bad(p: &Pending, why: &str) -> bool {
+    if bad_keys(|keys| !keys.insert(p.key.clone())) {
+        return false;
+    }
+    if let Some(dir) = super::library::folder() {
+        use std::io::Write;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
+        if let Ok(mut f) = file {
+            let _ = writeln!(f, "{}", super::known::bad_line(&p.key, &super::known::fingerprint(), why));
+        }
+    }
+    true
+}
+
+/// Seconds after which a compile still going is taken for one the driver's
+/// compiler hangs on (`VICTORY_COMPILE_HUNG_S`, 0: never), as `victory warm`
+/// takes one (180 s there too).
+fn hung_after() -> Option<u64> {
+    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let s = std::env::var("VICTORY_COMPILE_HUNG_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180);
+        (s > 0).then_some(s)
+    })
+}
+
+/// The compiles that go on and on. Runs 14 and 16 had 2 pipelines "being
+/// made" from their first seconds to their end, unnamed, while the
+/// process's private memory grew some 20 MB/s, and the run ended at its
+/// memory limit; `victory warm` knows of compiles on this Intel UHD that
+/// took 23 GB in 50 s. Each minute of such a compile is logged with its key
+/// and the process's private memory, and one past [`hung_after`] is written
+/// in `warm-bad.txt` as `victory warm` writes one, so that the next runs
+/// leave it out. The worker is not stopped: it is inside the driver, which
+/// may hold locks the other compiles need.
+fn long_compiles() {
+    let long: Vec<(usize, Arc<Pending>, u64, bool)> = {
+        let jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.iter()
+            .enumerate()
+            .filter_map(|(slot, job)| {
+                let (p, _, began) = job.as_ref()?;
+                let secs = began.elapsed().as_secs();
+                let (log, hung) = long_compile_due(secs, TOLD[slot].load(Ordering::Relaxed), hung_after());
+                log.then(|| (slot, p.clone(), secs, hung))
+            })
+            .collect()
+    };
+    for (slot, p, secs, hung) in long {
+        TOLD[slot].store(secs / 60, Ordering::Relaxed);
+        let private_mb = crate::host::ram_sample().map(|s| s.1 >> 20);
+        let written = hung && write_bad(&p, &format!("hung for {secs} s in a run: {:?}", p.shaders));
+        tracing::warn!(
+            key = p.key,
+            shaders = ?p.shaders,
+            seconds = secs,
+            private_mb,
+            "a pipeline is still being made{}",
+            if written {
+                ": taken for a compile the driver hangs on, the next runs leave it out (warm-bad.txt; VICTORY_COMPILE_HUNG_S)"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+/// For a compile `secs` old whose first `told` minutes were logged, and the
+/// hang limit `after`: whether to log it now (once a minute), and whether
+/// it is taken for a hang then.
+fn long_compile_due(secs: u64, told: u64, after: Option<u64>) -> (bool, bool) {
+    let log = secs / 60 > told;
+    (log, log && after.is_some_and(|after| secs >= after))
+}
+
 /// The worker at `slot` is gone with the pipeline it was making.
 fn lost(slot: usize) {
     let job = {
         let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         jobs.get_mut(slot).and_then(Option::take)
     };
-    let Some((p, screens_only)) = job else {
+    let Some((p, screens_only, _)) = job else {
         return;
     };
     if GAVE_UP[slot].swap(false, Ordering::Relaxed) {
@@ -517,6 +702,14 @@ fn lost(slot: usize) {
             shaders = ?p.shaders,
             "the compiler called abort() making a pipeline (an assertion or an unhandled exception: vkd3d-proton's dxil-spirv, or no memory): it is left out, the worker is replaced"
         );
+    } else if OVERFLOWED[slot].swap(false, Ordering::Relaxed) {
+        tracing::error!(
+            key = p.key,
+            shaders = ?p.shaders,
+            rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+            "the compiler ran out of stack making a pipeline (vkd3d-proton's dxil-spirv walking the shader's control flow without end): it is left out, \
+             the worker is replaced, and the next run does not make it"
+        );
     } else {
         tracing::error!(
             key = p.key,
@@ -526,14 +719,7 @@ fn lost(slot: usize) {
             "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
         );
     }
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
-    if !known && let Some(dir) = super::library::folder() {
-        use std::io::Write;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
-        if let Ok(mut f) = file {
-            let _ = writeln!(f, "{} ended the compiler in a run: {:?}", p.key, p.shaders);
-        }
-    }
+    write_bad(&p, &format!("ended the compiler in a run: {:?}", p.shaders));
     let _ = p.made.set(None);
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -902,6 +1088,7 @@ fn spawn_worker(screens_only: bool) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{slot}"))
+        .stack_size(COMPILE_STACK)
         .spawn(move || {
             WORKER_SLOT.set(slot);
             // Below the title's own threads (loading, recording),
@@ -989,6 +1176,41 @@ mod tests {
         }
     }
 
+    /// A compile that runs out of stack is taken by the guard, as dxil-spirv
+    /// walking a shader's control flow without end was: the process goes on,
+    /// and the worker it took is told apart (it is replaced elsewhere).
+    #[test]
+    fn a_stack_overflow_in_a_compile_leaves_the_worker_out() {
+        /// As deep as the stack goes: each level keeps 512 bytes.
+        fn deeper(n: u64) -> u64 {
+            let here = std::hint::black_box([n; 64]);
+            if std::hint::black_box(n) == u64::MAX {
+                return here[0];
+            }
+            deeper(n + 1).wrapping_add(here[7])
+        }
+        if !guard_on() {
+            return;
+        }
+        guard_start();
+        let before = CAUGHT.load(Ordering::Acquire);
+        let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+        let worker = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                WORKER_SLOT.set(slot);
+                COMPILING.set(true);
+                std::hint::black_box(deeper(0))
+            })
+            .unwrap();
+        let started = Instant::now();
+        while CAUGHT.load(Ordering::Acquire) == before && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(CAUGHT.load(Ordering::Acquire) > before, "the overflow was taken");
+        assert!(!worker.is_finished(), "the worker stays asleep");
+    }
+
     /// winevulkan ending the process inside a worker's compile is taken by
     /// the guard; its import of `ExitProcess` is pointed at the guard.
     #[test]
@@ -1022,6 +1244,21 @@ mod tests {
         assert!(CAUGHT.load(Ordering::Acquire) > before, "the end was taken");
     }
 
+    /// A compile is logged once a minute from its first, and taken for a
+    /// hang at the first look past the limit; never with no limit.
+    #[test]
+    fn a_long_compile_is_told_once_a_minute_and_taken_for_a_hang_past_the_limit() {
+        let limit = Some(180);
+        assert_eq!(long_compile_due(59, 0, limit), (false, false));
+        assert_eq!(long_compile_due(60, 0, limit), (true, false));
+        assert_eq!(long_compile_due(110, 1, limit), (false, false));
+        assert_eq!(long_compile_due(125, 1, limit), (true, false));
+        assert_eq!(long_compile_due(185, 2, limit), (true, true));
+        assert_eq!(long_compile_due(190, 3, limit), (false, false));
+        assert_eq!(long_compile_due(250, 0, limit), (true, true));
+        assert_eq!(long_compile_due(600, 9, None), (true, false));
+    }
+
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
@@ -1043,6 +1280,18 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A pipeline the card hung in is not made again.
+    #[test]
+    fn a_pipeline_the_card_hung_in_is_not_made() {
+        let p = Pending::new(Vec::new(), None);
+        hung(|all| all.insert(hashes(&p)));
+        let before = SKIPPED_HUNG.load(Ordering::Relaxed);
+        p.make();
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(SKIPPED_HUNG.load(Ordering::Relaxed) > before);
+        hung(|all| all.remove(&hashes(&p)));
     }
 
     /// A pipeline the compiler crashed on is not made again: no compile.
