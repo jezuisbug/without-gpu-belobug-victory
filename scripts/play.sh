@@ -90,6 +90,16 @@ victory="$root/target/x86_64-pc-windows-msvc/$build/victory.exe"
 [[ -f $victory ]] || { echo "No $victory. Build it first: scripts/linux/build.sh $build"; exit 1; }
 [[ $warm == 1 || -f $exe ]] || { echo "No $exe."; exit 1; }
 
+# One VIctory at a time. Run 18 of 2026-11-28 started while `--warm` was
+# still making pipelines: the run read warm-bad.txt before the warm had
+# written the compile it hangs on into it, made that pipeline itself (some
+# 5 GB in 3 minutes), the warm's 8 processes took memory and swap beside it,
+# and the kernel ended the run at its limit.
+if [[ $dry != 1 ]] && others=$(pgrep -f 'victory\.exe (run|warm)( |$)'); then
+    echo "VIctory is still running (process ${others//$'\n'/, }): a run or --warm. Wait for it to end, or end it, and start again." >&2
+    exit 1
+fi
+
 # A Unix path as Windows programs under Wine see it: Wine's Z: drive is /.
 winpath() {
     local p

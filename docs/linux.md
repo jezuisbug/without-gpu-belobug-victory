@@ -673,6 +673,30 @@ buffers went from 0.2 to 3.3 GB in 15 s. Under them lay only 1.6 GB of
 title memory, because memory asked for with different ranges is copied
 once for each window. Run 14 had 3.3 GB over 1.7 GB.
 
+**Run 17** (17:48) reached the world and ran 4,000 to 6,700 draws a frame
+for 4.5 minutes, at 0.3 fps. The card ran at 1,200 MHz, render 70 to 100 %.
+The frame was the CPU's:
+
+- 9.3 s of list calls over 8 threads;
+- 1.7 GB compared after submissions;
+- 8.2 GB checked by the write watch.
+
+The run ended with a lost device. The kernel said `GPU HANG` for
+`dispatch 16x16x1 [compute b0d5ffa0801b7450]`; crumbs named it, and it was
+written into `card-hung.txt`. For the 34 s before the reset, the usage line
+read render 0 % and 0 MHz. The i915 error state, which would say whether
+the card was in a loop or a wait, needs root.
+
+The watchdog named two compiles at 63 s. `play.sh --warm` afterwards found
+them and one more hung for 180 s: `4665942e…`, `684aaaf4…` and `812e5d63…`.
+
+**Run 18** (18:03) was started while that warm still ran. It read
+`warm-bad.txt` before `684aaaf4…` was written into it, and made that
+pipeline from its first seconds. The warm's processes took swap beside it,
+and the kernel ended the run at its limit, with 9.9 GB in swap and 11.2 GB
+unevictable (the card's buffers). `play.sh` now refuses to start while a
+VIctory run or warm is still running.
+
 ### Compute programs vkd3d-proton's DXIL converter crashes on
 
 Ten compute pipelines under the current translator do not reach the
