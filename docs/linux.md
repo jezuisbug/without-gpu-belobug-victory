@@ -638,6 +638,41 @@ it at its memory limit 20 s after the world began. Two faults of mine:
   own process. Checked with a wineserver started outside the scope: "the
   run's limit 20000 MB".
 
+### Run 16: two compiles that never end, and the memory they took
+
+Run 16 (2026-11-28 17:19) had both fixes: 222 pipelines left out, and the
+limit read (21,773 MB). In the menus it ran at 30 fps, and the kernel's
+count put the card's render engine at 35 to 47 % busy. The card's own
+sleep counter (`gt/gt0/rc6_residency_ms`) agreed: awake 75 % of 4 s, at
+about 300 MHz. The kernel ended the run at its limit at 17:24, 20 s after
+the world's first pipelines. Its report: 22.3 GB at the limit, plus 9.8 GB
+of the run's memory in swap (anon 10.3 GB, shmem 12.3 GB).
+
+- From its first seconds to its end, the frame line said `(2 being made)`.
+- The process's private memory grew about 20 MB/s: 11.4 to 14.6 GB from
+  20:21:26 to 20:24:05 UTC. Over the same time the copies, the textures
+  and our own allocations stood still.
+- `play.sh --warm` made the 129 pipelines that earlier runs had drawn
+  with and that no warm had made. Two hung for 180 s:
+  `c320b040520123b33eeaaf785488bdcd` and `34005824a3878a5780d6057a697eac64`.
+- One of them alone (`victory warm --these c320b040...`) used one core at
+  99 % and held 0.9 GB at 9 s, 1.8 GB at 29 s, 4.2 GB at 89 s and 4.5 GB at
+  124 s. Two of them over five minutes account for the swap.
+
+Both are now in `warm-bad.txt`. A run now also watches the compiles that
+go on:
+
+- It logs each minute of one, with its key and the private memory.
+- It writes one that passes 180 s into `warm-bad.txt`, as `victory warm`
+  does, so the next runs leave it out (`VICTORY_COMPILE_HUNG_S`; `0`:
+  never).
+- It cannot stop the worker, which is inside the driver.
+
+Also seen in this run, not changed: as the world began, the windows outside
+buffers went from 0.2 to 3.3 GB in 15 s. Under them lay only 1.6 GB of
+title memory, because memory asked for with different ranges is copied
+once for each window. Run 14 had 3.3 GB over 1.7 GB.
+
 ### Compute programs vkd3d-proton's DXIL converter crashes on
 
 Ten compute pipelines under the current translator do not reach the

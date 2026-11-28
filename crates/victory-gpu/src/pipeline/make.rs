@@ -249,9 +249,12 @@ static OVERFLOWED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; 
 pub(crate) const COMPILE_STACK: usize = 8 << 20;
 /// Workers the guard took out of a crashed or aborted compile, over the run.
 static CAUGHT: AtomicU64 = AtomicU64::new(0);
-/// What each slot's worker is making, and whether it takes passes over the
-/// screen alone. Never locked by the handler.
-static ACTIVE_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool)>>> = Mutex::new(Vec::new());
+/// What each slot's worker is making, whether it takes passes over the
+/// screen alone, and since when. Never locked by the handler.
+static ACTIVE_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool, Instant)>>> = Mutex::new(Vec::new());
+/// Per worker slot: the minutes of its compile already logged
+/// ([`long_compiles`]).
+static TOLD: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 
 thread_local! {
     /// This worker's slot (`usize::MAX`: none).
@@ -272,7 +275,8 @@ impl Compile {
             if jobs.len() < MAX_SLOTS {
                 jobs.resize(MAX_SLOTS, None);
             }
-            jobs[slot] = Some((p.clone(), screens_only));
+            jobs[slot] = Some((p.clone(), screens_only, Instant::now()));
+            TOLD[slot].store(0, Ordering::Relaxed);
             COMPILING.set(true);
         }
         Compile { slot }
@@ -581,11 +585,13 @@ fn say_abort(slot: usize) {
 
 /// The thread that deals with the workers the compiler crashed under.
 fn watch() {
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     loop {
         let event = CRASH_EVENT.load(Ordering::Acquire);
-        // SAFETY: the event lives as long as the process.
-        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, INFINITE) };
+        // SAFETY: the event lives as long as the process. Woken every 10 s
+        // too, for the compiles that go on and on.
+        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, 10_000) };
+        long_compiles();
         for slot in 0..MAX_SLOTS {
             if CRASHED[slot].swap(false, Ordering::AcqRel) {
                 if ABORTED[slot].load(Ordering::Relaxed) {
@@ -598,13 +604,89 @@ fn watch() {
     }
 }
 
+/// `p` goes on the list of the pipelines left out (`warm-bad.txt`, read by
+/// the next runs and by `victory warm`), once; false if it was there.
+fn write_bad(p: &Pending, why: &str) -> bool {
+    if bad_keys(|keys| !keys.insert(p.key.clone())) {
+        return false;
+    }
+    if let Some(dir) = super::library::folder() {
+        use std::io::Write;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
+        if let Ok(mut f) = file {
+            let _ = writeln!(f, "{}", super::known::bad_line(&p.key, &super::known::fingerprint(), why));
+        }
+    }
+    true
+}
+
+/// Seconds after which a compile still going is taken for one the driver's
+/// compiler hangs on (`VICTORY_COMPILE_HUNG_S`, 0: never), as `victory warm`
+/// takes one (180 s there too).
+fn hung_after() -> Option<u64> {
+    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let s = std::env::var("VICTORY_COMPILE_HUNG_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180);
+        (s > 0).then_some(s)
+    })
+}
+
+/// The compiles that go on and on. Runs 14 and 16 had 2 pipelines "being
+/// made" from their first seconds to their end, unnamed, while the
+/// process's private memory grew some 20 MB/s, and the run ended at its
+/// memory limit; `victory warm` knows of compiles on this Intel UHD that
+/// took 23 GB in 50 s. Each minute of such a compile is logged with its key
+/// and the process's private memory, and one past [`hung_after`] is written
+/// in `warm-bad.txt` as `victory warm` writes one, so that the next runs
+/// leave it out. The worker is not stopped: it is inside the driver, which
+/// may hold locks the other compiles need.
+fn long_compiles() {
+    let long: Vec<(usize, Arc<Pending>, u64, bool)> = {
+        let jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.iter()
+            .enumerate()
+            .filter_map(|(slot, job)| {
+                let (p, _, began) = job.as_ref()?;
+                let secs = began.elapsed().as_secs();
+                let (log, hung) = long_compile_due(secs, TOLD[slot].load(Ordering::Relaxed), hung_after());
+                log.then(|| (slot, p.clone(), secs, hung))
+            })
+            .collect()
+    };
+    for (slot, p, secs, hung) in long {
+        TOLD[slot].store(secs / 60, Ordering::Relaxed);
+        let private_mb = crate::host::ram_sample().map(|s| s.1 >> 20);
+        let written = hung && write_bad(&p, &format!("hung for {secs} s in a run: {:?}", p.shaders));
+        tracing::warn!(
+            key = p.key,
+            shaders = ?p.shaders,
+            seconds = secs,
+            private_mb,
+            "a pipeline is still being made{}",
+            if written {
+                ": taken for a compile the driver hangs on, the next runs leave it out (warm-bad.txt; VICTORY_COMPILE_HUNG_S)"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+/// For a compile `secs` old whose first `told` minutes were logged, and the
+/// hang limit `after`: whether to log it now (once a minute), and whether
+/// it is taken for a hang then.
+fn long_compile_due(secs: u64, told: u64, after: Option<u64>) -> (bool, bool) {
+    let log = secs / 60 > told;
+    (log, log && after.is_some_and(|after| secs >= after))
+}
+
 /// The worker at `slot` is gone with the pipeline it was making.
 fn lost(slot: usize) {
     let job = {
         let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         jobs.get_mut(slot).and_then(Option::take)
     };
-    let Some((p, screens_only)) = job else {
+    let Some((p, screens_only, _)) = job else {
         return;
     };
     if GAVE_UP[slot].swap(false, Ordering::Relaxed) {
@@ -637,15 +719,7 @@ fn lost(slot: usize) {
             "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
         );
     }
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
-    if !known && let Some(dir) = super::library::folder() {
-        use std::io::Write;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
-        if let Ok(mut f) = file {
-            let why = format!("ended the compiler in a run: {:?}", p.shaders);
-            let _ = writeln!(f, "{}", super::known::bad_line(&p.key, &super::known::fingerprint(), &why));
-        }
-    }
+    write_bad(&p, &format!("ended the compiler in a run: {:?}", p.shaders));
     let _ = p.made.set(None);
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1168,6 +1242,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(CAUGHT.load(Ordering::Acquire) > before, "the end was taken");
+    }
+
+    /// A compile is logged once a minute from its first, and taken for a
+    /// hang at the first look past the limit; never with no limit.
+    #[test]
+    fn a_long_compile_is_told_once_a_minute_and_taken_for_a_hang_past_the_limit() {
+        let limit = Some(180);
+        assert_eq!(long_compile_due(59, 0, limit), (false, false));
+        assert_eq!(long_compile_due(60, 0, limit), (true, false));
+        assert_eq!(long_compile_due(110, 1, limit), (false, false));
+        assert_eq!(long_compile_due(125, 1, limit), (true, false));
+        assert_eq!(long_compile_due(185, 2, limit), (true, true));
+        assert_eq!(long_compile_due(190, 3, limit), (false, false));
+        assert_eq!(long_compile_due(250, 0, limit), (true, true));
+        assert_eq!(long_compile_due(600, 9, None), (true, false));
     }
 
     #[test]
